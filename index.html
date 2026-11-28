@@ -164,9 +164,16 @@
     // ---------------------------------------------------------------------------
     const appId = typeof __app_id !== 'undefined' ? __app_id : 'jejaksantri-tpq-app';
 
-    // Jika di-deploy mandiri di luar pratinjau (mis. Netlify/GitHub Pages),
-    // Anda dapat menempelkan objek konfigurasi proyek cloud Anda di sini.
-    const FALLBACK_CLOUD_CONFIG = null;
+    // Konfigurasi Firebase proyek JejakSantri (digunakan saat deploy mandiri di Vercel)
+    const FALLBACK_CLOUD_CONFIG = {
+      apiKey: "AIzaSyBCKFFGBT2AciESR0MukIEAdETKMu2n4Xg",
+      authDomain: "jejak-santri.firebaseapp.com",
+      projectId: "jejak-santri",
+      storageBucket: "jejak-santri.firebasestorage.app",
+      messagingSenderId: "718620044963",
+      appId: "1:718620044963:web:7333ba8ff72075b6a31916",
+      measurementId: "G-YCJQGN2EJ6"
+    };
 
     const SETORAN_KATEGORI = ['Iqro', "Al-Qur'an", 'Hafalan', 'Adab'];
     const SETORAN_STATUS = ['Lancar', 'Cukup', 'Ulangi'];
