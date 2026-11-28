@@ -134,33 +134,87 @@
   <!-- Kontainer Notifikasi Toast -->
   <div id="toast-root" class="no-print fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-[calc(100%-2.5rem)] pointer-events-none"></div>
 
-  <script>
+  <script type="module">
     /**
      * ============================================================================
-     * JEJAKSANTRI — APLIKASI BUKU PENGHUBUNG & MANAJEMEN SANTRI TPQ
+     * JEJAKSANTRI — APLIKASI BUKU PENGHUBUNG & MANAJEMEN SANTRI TPQ (PRODUKSI)
      * ============================================================================
-     * Arsitektur:
-     * 1. Konstanta & Utilitas (tanggal, generator token 12 karakter, format WA, salin teks)
-     * 2. Manajemen Data & LocalStorage + Seed Data Otomatis
-     * 3. State UI & Hash Router (#/, #/ustaz, #/pantau/:token)
-     * 4. Renderer Halaman Depan, Panel Ustaz (4 Menu), dan Portal Wali Santri (+ Print View)
-     * 5. Modal & Notifikasi Toast (tanpa alert/confirm bawaan browser)
+     * Fitur Operasional Nyata:
+     * 1. Sinkronisasi Cloud Real-Time antar perangkat (HP Ustaz <-> HP Wali Santri)
+     * 2. Pengamanan Panel Ustaz dengan PIN Akses (dapat diubah di Pengaturan TPQ)
+     * 3. Pengaturan Profil TPQ dinamis (Nama TPQ, Ustaz, WA, dan Daftar Halaqah)
+     * 4. Manajemen Santri, Kartu QR unik 12 karakter, Presensi 1-Klik, Setoran & Kegiatan
+     * 5. Portal Wali Read-Only + Cetak Rapor PDF Hitam-Putih Minimalis
      */
 
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js';
+    import { getAuth, signInAnonymously, signInWithCustomToken } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js';
+    import {
+      getFirestore,
+      collection,
+      doc,
+      setDoc,
+      updateDoc,
+      deleteDoc,
+      onSnapshot
+    } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
+
     // ---------------------------------------------------------------------------
-    // 1. KONSTANTA & UTILITAS
+    // 1. KONFIGURASI CLOUD & KONSTANTA DEFAULT
     // ---------------------------------------------------------------------------
-    const STORAGE_KEY = 'jejaksantri_tpq_data_v1';
-    const HALAQAH_LIST = ['Iqro 1-3', 'Iqro 4-6', 'Tahfidz'];
-    const SETORAN_KATEGORI = ['Iqro', 'Al-Qur\'an', 'Hafalan', 'Adab'];
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'jejaksantri-tpq-app';
+
+    // Jika di-deploy mandiri di luar pratinjau (mis. Netlify/GitHub Pages),
+    // Anda dapat menempelkan objek konfigurasi proyek cloud Anda di sini.
+    const FALLBACK_CLOUD_CONFIG = null;
+
+    const SETORAN_KATEGORI = ['Iqro', "Al-Qur'an", 'Hafalan', 'Adab'];
     const SETORAN_STATUS = ['Lancar', 'Cukup', 'Ulangi'];
     const PRESENSI_STATUS = ['Hadir', 'Izin', 'Sakit', 'Alfa'];
-    const USTAZ_CONFIG = {
-      namaTpq: 'TPQ Al-Ikhlas JejakSantri',
-      namaUstaz: 'Ust. Ahmad Fauzan',
+
+    const DEFAULT_SETTINGS = {
+      namaTpq: 'TPQ JejakSantri',
+      namaUstaz: 'Ustaz Pembimbing',
       waUstaz: '6281234567890',
+      pinUstaz: '123456',
+      halaqahList: ['Iqro 1-3', 'Iqro 4-6', 'Tahfidz'],
     };
 
+    // Instance layanan & state sinkronisasi
+    let db = null;
+    let auth = null;
+    let currentUser = null;
+    let isCloudReady = false;
+    let cloudError = null;
+    let unsubscribers = [];
+
+    // State data real-time di memori (disinkronkan otomatis dari cloud)
+    const appData = {
+      settings: { ...DEFAULT_SETTINGS },
+      santri: [],
+      presensi: [],
+      setoran: [],
+      kegiatan: [],
+    };
+
+    // State tampilan UI (dalam sesi berjalan)
+    const uiState = {
+      isUstazUnlocked: false,
+      ustazTab: 'dashboard', // 'dashboard' | 'santri' | 'presensi' | 'setoran' | 'pengaturan'
+      santriFilterHalaqah: 'Semua',
+      santriSearch: '',
+      presensiDate: getLocalDateISO(0),
+      presensiHalaqah: 'Semua',
+      setoranSubTab: 'personal', // 'personal' | 'kelas'
+      setoranFilterHalaqah: 'Semua',
+      preselectSantriId: null,
+      waliFilterKategori: 'Semua',
+      activeModal: null, // mencegah penutupan paksa saat snapshot masuk
+    };
+
+    // ---------------------------------------------------------------------------
+    // 2. UTILITAS UMUM
+    // ---------------------------------------------------------------------------
     /** Menghasilkan token acak aman sepanjang 12 karakter alfanumerik */
     function generateToken(length = 12) {
       const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
@@ -171,12 +225,12 @@
       return result;
     }
 
-    /** Menghasilkan ID unik untuk entitas */
+    /** Menghasilkan ID dokumen unik */
     function generateId(prefix = 'id') {
       return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     }
 
-    /** Mendapatkan tanggal lokal dalam format YYYY-MM-DD (offset hari opsional) */
+    /** Mendapatkan tanggal lokal format YYYY-MM-DD */
     function getLocalDateISO(offsetDays = 0) {
       const d = new Date();
       d.setDate(d.getDate() + offsetDays);
@@ -186,7 +240,7 @@
       return `${year}-${month}-${day}`;
     }
 
-    /** Format tanggal YYYY-MM-DD ke bahasa Indonesia (contoh: 28 Nov 2026) */
+    /** Format tanggal YYYY-MM-DD ke bahasa Indonesia */
     function formatTanggalID(isoDate, longFormat = false) {
       if (!isoDate) return '-';
       const parts = isoDate.split('-');
@@ -201,7 +255,7 @@
       return `${dateObj.getDate()} ${bulanPendek[dateObj.getMonth()]} ${dateObj.getFullYear()}`;
     }
 
-    /** Escape HTML untuk mencegah XSS saat merender input pengguna */
+    /** Escape HTML untuk mencegah XSS */
     function escapeHTML(str) {
       if (str === null || str === undefined) return '';
       return String(str)
@@ -212,7 +266,7 @@
         .replace(/'/g, '&#39;');
     }
 
-    /** Format nomor WhatsApp Indonesia ke format internasional 62... */
+    /** Format nomor WhatsApp Indonesia ke 62... */
     function formatWaNumber(phone) {
       let cleaned = String(phone || '').replace(/[^0-9]/g, '');
       if (cleaned.startsWith('0')) {
@@ -229,7 +283,13 @@
       return `${base}#/pantau/${token}`;
     }
 
-    /** Menyalin teks ke clipboard menggunakan execCommand agar aman di iframe maupun file lokal */
+    /** Daftar halaqah aktif dari pengaturan TPQ */
+    function getHalaqahList() {
+      const list = appData.settings.halaqahList;
+      return Array.isArray(list) && list.length > 0 ? list : DEFAULT_SETTINGS.halaqahList;
+    }
+
+    /** Menyalin teks ke clipboard menggunakan execCommand agar aman di iframe */
     function copyToClipboard(text, successMsg = 'Tautan berhasil disalin') {
       try {
         const tempInput = document.createElement('textarea');
@@ -252,7 +312,7 @@
       }
     }
 
-    /** Render ikon Lucide setiap kali DOM diperbarui */
+    /** Render ulang ikon Lucide */
     function refreshIcons() {
       if (window.lucide && typeof window.lucide.createIcons === 'function') {
         window.lucide.createIcons();
@@ -260,274 +320,296 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 2. DATA LAYER & SEED DATA OTOMATIS (localStorage)
+    // 3. LAPISAN DATABASE CLOUD REAL-TIME (AUTENTIKASI + LISTENER + OPERASI CRUD)
     // ---------------------------------------------------------------------------
-    function createSeedData() {
-      const today = getLocalDateISO(0);
-      const d1 = getLocalDateISO(-1);
-      const d2 = getLocalDateISO(-2);
-      const d3 = getLocalDateISO(-3);
-      const d4 = getLocalDateISO(-4);
-
-      const santri = [
-        {
-          id: 'snt_1',
-          nama: 'Aisyah Humaira',
-          halaqah: 'Iqro 1-3',
-          namaWali: 'Ibu Siti Aminah',
-          noWa: '081234561001',
-          token: generateToken(12),
-          createdAt: d4,
-        },
-        {
-          id: 'snt_2',
-          nama: 'Muhammad Rayyan',
-          halaqah: 'Iqro 1-3',
-          namaWali: 'Bpk. Hendra Wijaya',
-          noWa: '081234561002',
-          token: generateToken(12),
-          createdAt: d4,
-        },
-        {
-          id: 'snt_3',
-          nama: 'Fatimah Az-Zahra',
-          halaqah: 'Iqro 4-6',
-          namaWali: 'Ibu Nurul Hidayah',
-          noWa: '081234561003',
-          token: generateToken(12),
-          createdAt: d4,
-        },
-        {
-          id: 'snt_4',
-          nama: 'Zayd Al-Faruq',
-          halaqah: 'Iqro 4-6',
-          namaWali: 'Bpk. Ridwan Kamiluddin',
-          noWa: '081234561004',
-          token: generateToken(12),
-          createdAt: d4,
-        },
-        {
-          id: 'snt_5',
-          nama: 'Hafizh Abdurrahman',
-          halaqah: 'Tahfidz',
-          namaWali: 'Bpk. Sulaiman Hakim',
-          noWa: '081234561005',
-          token: generateToken(12),
-          createdAt: d4,
-        },
-        {
-          id: 'snt_6',
-          nama: 'Khadijah Salma',
-          halaqah: 'Tahfidz',
-          namaWali: 'Ibu Rahmawati',
-          noWa: '081234561006',
-          token: generateToken(12),
-          createdAt: d4,
-        },
-      ];
-
-      // Riwayat presensi beberapa hari terakhir
-      const presensi = [
-        // 3 hari lalu
-        { id: 'pr_1', santriId: 'snt_1', tanggal: d3, status: 'Hadir' },
-        { id: 'pr_2', santriId: 'snt_2', tanggal: d3, status: 'Hadir' },
-        { id: 'pr_3', santriId: 'snt_3', tanggal: d3, status: 'Hadir' },
-        { id: 'pr_4', santriId: 'snt_4', tanggal: d3, status: 'Izin' },
-        { id: 'pr_5', santriId: 'snt_5', tanggal: d3, status: 'Hadir' },
-        { id: 'pr_6', santriId: 'snt_6', tanggal: d3, status: 'Hadir' },
-        // 2 hari lalu
-        { id: 'pr_7', santriId: 'snt_1', tanggal: d2, status: 'Hadir' },
-        { id: 'pr_8', santriId: 'snt_2', tanggal: d2, status: 'Sakit' },
-        { id: 'pr_9', santriId: 'snt_3', tanggal: d2, status: 'Hadir' },
-        { id: 'pr_10', santriId: 'snt_4', tanggal: d2, status: 'Hadir' },
-        { id: 'pr_11', santriId: 'snt_5', tanggal: d2, status: 'Hadir' },
-        { id: 'pr_12', santriId: 'snt_6', tanggal: d2, status: 'Hadir' },
-        // Kemarin
-        { id: 'pr_13', santriId: 'snt_1', tanggal: d1, status: 'Hadir' },
-        { id: 'pr_14', santriId: 'snt_2', tanggal: d1, status: 'Hadir' },
-        { id: 'pr_15', santriId: 'snt_3', tanggal: d1, status: 'Hadir' },
-        { id: 'pr_16', santriId: 'snt_4', tanggal: d1, status: 'Alfa' },
-        { id: 'pr_17', santriId: 'snt_5', tanggal: d1, status: 'Hadir' },
-        { id: 'pr_18', santriId: 'snt_6', tanggal: d1, status: 'Hadir' },
-        // Hari ini
-        { id: 'pr_19', santriId: 'snt_1', tanggal: today, status: 'Hadir' },
-        { id: 'pr_20', santriId: 'snt_2', tanggal: today, status: 'Hadir' },
-        { id: 'pr_21', santriId: 'snt_3', tanggal: today, status: 'Hadir' },
-        { id: 'pr_22', santriId: 'snt_4', tanggal: today, status: 'Hadir' },
-        { id: 'pr_23', santriId: 'snt_5', tanggal: today, status: 'Hadir' },
-        { id: 'pr_24', santriId: 'snt_6', tanggal: today, status: 'Izin' },
-      ];
-
-      // Riwayat setoran personal
-      const setoran = [
-        {
-          id: 'st_1',
-          santriId: 'snt_1',
-          tanggal: today,
-          kategori: 'Iqro',
-          jilidSurah: 'Iqro 2',
-          halaman: 'Hal. 18 - 19',
-          status: 'Lancar',
-          catatan: 'MasyaAllah, bacaan huruf sambung sudah mulai lancar dan tartil.',
-          createdAt: Date.now() - 1000 * 60 * 30,
-        },
-        {
-          id: 'st_2',
-          santriId: 'snt_1',
-          tanggal: d1,
-          kategori: 'Hafalan',
-          jilidSurah: 'QS. Al-Falaq',
-          halaman: 'Ayat 1 - 5',
-          status: 'Lancar',
-          catatan: 'Hafalan tuntas, makhraj huruf Qaf sudah bagus.',
-          createdAt: Date.now() - 1000 * 60 * 60 * 24,
-        },
-        {
-          id: 'st_3',
-          santriId: 'snt_2',
-          tanggal: today,
-          kategori: 'Iqro',
-          jilidSurah: 'Iqro 1',
-          halaman: 'Hal. 24',
-          status: 'Ulangi',
-          catatan: 'Perlu pengulangan membedakan huruf Dzal dan Zai di rumah ya Ayah/Bunda.',
-          createdAt: Date.now() - 1000 * 60 * 45,
-        },
-        {
-          id: 'st_4',
-          santriId: 'snt_3',
-          tanggal: today,
-          kategori: 'Iqro',
-          jilidSurah: 'Iqro 5',
-          halaman: 'Hal. 11 - 12',
-          status: 'Lancar',
-          catatan: 'Hukum bacaan mad thabi\'i dan tanwin sangat baik.',
-          createdAt: Date.now() - 1000 * 60 * 20,
-        },
-        {
-          id: 'st_5',
-          santriId: 'snt_4',
-          tanggal: today,
-          kategori: 'Al-Qur\'an',
-          jilidSurah: 'QS. Al-Baqarah',
-          halaman: 'Hal. 14 (Ayat 89-93)',
-          status: 'Ulangi',
-          catatan: 'Tempo bacaan agak terburu-buru, besok diulang lagi dengan lebih tenang.',
-          createdAt: Date.now() - 1000 * 60 * 60,
-        },
-        {
-          id: 'st_6',
-          santriId: 'snt_5',
-          tanggal: today,
-          kategori: 'Hafalan',
-          jilidSurah: 'QS. An-Naba\'',
-          halaman: 'Ayat 1 - 20',
-          status: 'Lancar',
-          catatan: 'Setoran ziyadah sangat mutqin, siap lanjut ayat 21-30 besok.',
-          createdAt: Date.now() - 1000 * 60 * 15,
-        },
-        {
-          id: 'st_7',
-          santriId: 'snt_6',
-          tanggal: d1,
-          kategori: 'Hafalan',
-          jilidSurah: 'QS. Al-Mulk',
-          halaman: 'Ayat 1 - 12',
-          status: 'Cukup',
-          catatan: 'Masih ada sedikit lupa di ayat 9, mohon murojaah bersama di rumah.',
-          createdAt: Date.now() - 1000 * 60 * 60 * 26,
-        },
-        {
-          id: 'st_8',
-          santriId: 'snt_1',
-          tanggal: d2,
-          kategori: 'Adab',
-          jilidSurah: 'Doa Sebelum & Sesudah Makan',
-          halaman: 'Praktek Harian',
-          status: 'Lancar',
-          catatan: 'Sangat antusias mempraktekkan adab makan dengan tangan kanan.',
-          createdAt: Date.now() - 1000 * 60 * 60 * 48,
-        },
-      ];
-
-      // Riwayat kegiatan kelas (otomatis masuk linimasa santri di halaqah terkait)
-      const kegiatan = [
-        {
-          id: 'kg_1',
-          halaqah: 'Iqro 1-3',
-          tanggal: today,
-          judul: 'Praktek Wudhu & Doa Setelah Wudhu',
-          catatan: 'Seluruh santri mempraktekkan urutan wudhu dengan tertib di tempat wudhu masjid.',
-          createdAt: Date.now() - 1000 * 60 * 90,
-        },
-        {
-          id: 'kg_2',
-          halaqah: 'Iqro 4-6',
-          tanggal: d1,
-          judul: 'Belajar Tajwid Dasar: Nun Sukun & Tanwin',
-          catatan: 'Pengenalan hukum Idzhar Halqi dan Idgham Bighunnah menggunakan papan tulis interaktif.',
-          createdAt: Date.now() - 1000 * 60 * 60 * 25,
-        },
-        {
-          id: 'kg_3',
-          halaqah: 'Tahfidz',
-          tanggal: today,
-          judul: 'Murojaah Jama\'i Juz 30',
-          catatan: 'Murojaah bersama surah An-Nas sampai Ad-Dhuha untuk menjaga kelancaran hafalan lama.',
-          createdAt: Date.now() - 1000 * 60 * 100,
-        },
-      ];
-
-      return { santri, presensi, setoran, kegiatan };
+    function getPublicCollection(name) {
+      return collection(db, 'artifacts', appId, 'public', 'data', name);
     }
 
-    /** Muat data dari localStorage atau inisialisasi dengan seed data */
-    function loadData() {
+    function getPublicDoc(name, id) {
+      return doc(db, 'artifacts', appId, 'public', 'data', name, id);
+    }
+
+    /** Inisialisasi koneksi cloud, autentikasi, dan listener real-time */
+    async function initCloud() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) {
-          const seeded = createSeedData();
-          saveData(seeded);
-          return seeded;
+        const config =
+          typeof __firebase_config !== 'undefined'
+            ? JSON.parse(__firebase_config)
+            : FALLBACK_CLOUD_CONFIG;
+
+        if (!config) {
+          cloudError = 'Konfigurasi database cloud belum diatur. Jalankan di lingkungan pratinjau atau isi konfigurasi proyek Anda.';
+          renderRoute();
+          return;
         }
-        const parsed = JSON.parse(raw);
-        if (!parsed || !Array.isArray(parsed.santri)) {
-          const seeded = createSeedData();
-          saveData(seeded);
-          return seeded;
+
+        const app = initializeApp(config);
+        auth = getAuth(app);
+        db = getFirestore(app);
+
+        // Wajib autentikasi sebelum query/listener apapun
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          const cred = await signInWithCustomToken(auth, __initial_auth_token);
+          currentUser = cred.user;
+        } else {
+          const cred = await signInAnonymously(auth);
+          currentUser = cred.user;
         }
-        return parsed;
+
+        if (!currentUser) {
+          throw new Error('Autentikasi sesi gagal.');
+        }
+
+        setupRealtimeListeners();
       } catch (err) {
-        const seeded = createSeedData();
-        saveData(seeded);
-        return seeded;
+        console.error('Cloud init error:', err);
+        cloudError = 'Gagal terhubung ke server penyimpanan. Periksa koneksi internet Anda lalu muat ulang halaman.';
+        renderRoute();
       }
     }
 
-    /** Simpan state data ke localStorage */
-    function saveData(data) {
+    /** Pasang listener real-time untuk seluruh koleksi data TPQ */
+    function setupRealtimeListeners() {
+      if (!db || !currentUser) return;
+
+      // Bersihkan listener lama jika ada
+      unsubscribers.forEach((unsub) => {
+        if (typeof unsub === 'function') unsub();
+      });
+      unsubscribers = [];
+
+      let loadedFlags = { settings: false, santri: false, presensi: false, setoran: false, kegiatan: false };
+      const checkReadyAndRender = (key) => {
+        loadedFlags[key] = true;
+        if (!isCloudReady && Object.values(loadedFlags).every(Boolean)) {
+          isCloudReady = true;
+          renderRoute();
+        } else if (isCloudReady) {
+          // Perbarui tampilan secara halus tanpa menutup modal yang sedang dibuka pengguna
+          renderActiveViewPreserveFocus();
+        }
+      };
+
+      const onSnapErr = (label) => (err) => {
+        console.error(`Listener error (${label}):`, err);
+        showToast(`Sinkronisasi ${label} terkendala. Mencoba ulang...`, 'error');
+      };
+
+      // 1. Pengaturan TPQ
+      unsubscribers.push(
+        onSnapshot(
+          getPublicDoc('settings', 'tpq_config'),
+          (snap) => {
+            if (snap.exists()) {
+              const data = snap.data();
+              appData.settings = {
+                ...DEFAULT_SETTINGS,
+                ...data,
+                halaqahList:
+                  Array.isArray(data.halaqahList) && data.halaqahList.length > 0
+                    ? data.halaqahList
+                    : DEFAULT_SETTINGS.halaqahList,
+              };
+            } else {
+              appData.settings = { ...DEFAULT_SETTINGS };
+            }
+            checkReadyAndRender('settings');
+          },
+          onSnapErr('pengaturan')
+        )
+      );
+
+      // 2. Koleksi Santri
+      unsubscribers.push(
+        onSnapshot(
+          getPublicCollection('santri'),
+          (snap) => {
+            appData.santri = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+            checkReadyAndRender('santri');
+          },
+          onSnapErr('santri')
+        )
+      );
+
+      // 3. Koleksi Presensi
+      unsubscribers.push(
+        onSnapshot(
+          getPublicCollection('presensi'),
+          (snap) => {
+            appData.presensi = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            checkReadyAndRender('presensi');
+          },
+          onSnapErr('presensi')
+        )
+      );
+
+      // 4. Koleksi Setoran
+      unsubscribers.push(
+        onSnapshot(
+          getPublicCollection('setoran'),
+          (snap) => {
+            appData.setoran = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            checkReadyAndRender('setoran');
+          },
+          onSnapErr('setoran')
+        )
+      );
+
+      // 5. Koleksi Kegiatan Kelas
+      unsubscribers.push(
+        onSnapshot(
+          getPublicCollection('kegiatan'),
+          (snap) => {
+            appData.kegiatan = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            checkReadyAndRender('kegiatan');
+          },
+          onSnapErr('kegiatan')
+        )
+      );
+    }
+
+    /** Render ulang halaman saat ada pembaruan real-time tanpa mengganggu modal/ketikan */
+    function renderActiveViewPreserveFocus() {
+      const activeEl = document.activeElement;
+      const isTyping =
+        activeEl &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+      if (isTyping || uiState.activeModal) {
+        return;
+      }
+      renderRoute(false);
+    }
+
+    // Operasi Simpan/Hapus ke Cloud (selalu dijaga guard !db || !currentUser)
+    async function saveSettingsToCloud(newSettings) {
+      if (!db || !currentUser) return false;
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        await setDoc(getPublicDoc('settings', 'tpq_config'), {
+          ...newSettings,
+          updatedAt: Date.now(),
+        });
+        return true;
       } catch (err) {
-        showToast('Gagal menyimpan data ke penyimpanan lokal.', 'error');
+        console.error(err);
+        showToast('Gagal menyimpan pengaturan TPQ.', 'error');
+        return false;
       }
     }
 
-    // State global aplikasi
-    let appData = loadData();
-    const uiState = {
-      ustazTab: 'dashboard', // 'dashboard' | 'santri' | 'presensi' | 'setoran'
-      santriFilterHalaqah: 'Semua',
-      santriSearch: '',
-      presensiDate: getLocalDateISO(0),
-      presensiHalaqah: 'Semua',
-      setoranSubTab: 'personal', // 'personal' | 'kelas'
-      setoranFilterHalaqah: 'Semua',
-      waliFilterKategori: 'Semua',
-    };
+    async function saveSantriToCloud(santriObj, isEdit) {
+      if (!db || !currentUser) return false;
+      try {
+        if (isEdit) {
+          const { id, ...rest } = santriObj;
+          await updateDoc(getPublicDoc('santri', id), { ...rest, updatedAt: Date.now() });
+        } else {
+          const { id, ...rest } = santriObj;
+          await setDoc(getPublicDoc('santri', id), rest);
+        }
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal menyimpan data santri.', 'error');
+        return false;
+      }
+    }
+
+    async function deleteSantriFromCloud(santriId) {
+      if (!db || !currentUser) return false;
+      try {
+        await deleteDoc(getPublicDoc('santri', santriId));
+        // Hapus presensi dan setoran terkait
+        const relatedPresensi = appData.presensi.filter((p) => p.santriId === santriId);
+        const relatedSetoran = appData.setoran.filter((s) => s.santriId === santriId);
+        await Promise.all([
+          ...relatedPresensi.map((p) => deleteDoc(getPublicDoc('presensi', p.id))),
+          ...relatedSetoran.map((s) => deleteDoc(getPublicDoc('setoran', s.id))),
+        ]);
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal menghapus data santri.', 'error');
+        return false;
+      }
+    }
+
+    async function savePresensiToCloud(santriId, tanggal, status) {
+      if (!db || !currentUser) return false;
+      try {
+        const docId = `${santriId}_${tanggal}`;
+        await setDoc(getPublicDoc('presensi', docId), {
+          santriId,
+          tanggal,
+          status,
+          updatedAt: Date.now(),
+        });
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal menyimpan presensi.', 'error');
+        return false;
+      }
+    }
+
+    async function saveSetoranToCloud(setoranObj) {
+      if (!db || !currentUser) return false;
+      try {
+        const { id, ...rest } = setoranObj;
+        await setDoc(getPublicDoc('setoran', id), rest);
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal menyimpan catatan setoran.', 'error');
+        return false;
+      }
+    }
+
+    async function deleteSetoranFromCloud(id) {
+      if (!db || !currentUser) return false;
+      try {
+        await deleteDoc(getPublicDoc('setoran', id));
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal menghapus catatan setoran.', 'error');
+        return false;
+      }
+    }
+
+    async function saveKegiatanToCloud(kegiatanObj) {
+      if (!db || !currentUser) return false;
+      try {
+        const { id, ...rest } = kegiatanObj;
+        await setDoc(getPublicDoc('kegiatan', id), rest);
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal mengirim kegiatan kelas.', 'error');
+        return false;
+      }
+    }
+
+    async function deleteKegiatanFromCloud(id) {
+      if (!db || !currentUser) return false;
+      try {
+        await deleteDoc(getPublicDoc('kegiatan', id));
+        return true;
+      } catch (err) {
+        console.error(err);
+        showToast('Gagal menghapus kegiatan kelas.', 'error');
+        return false;
+      }
+    }
 
     // ---------------------------------------------------------------------------
-    // 3. SISTEM NOTIFIKASI TOAST & MODAL (PENGGANTI ALERT/CONFIRM)
+    // 4. NOTIFIKASI TOAST & MODAL (PENGGANTI ALERT/CONFIRM)
     // ---------------------------------------------------------------------------
     function showToast(message, type = 'success') {
       const root = document.getElementById('toast-root');
@@ -557,11 +639,13 @@
     }
 
     function closeModal() {
+      uiState.activeModal = null;
       const root = document.getElementById('modal-root');
       if (root) root.innerHTML = '';
     }
 
     function openConfirmModal({ title, description, confirmLabel = 'Ya, Lanjutkan', danger = false, onConfirm }) {
+      uiState.activeModal = 'confirm';
       const root = document.getElementById('modal-root');
       const btnClass = danger
         ? 'bg-red-600 hover:bg-red-700 text-white'
@@ -596,16 +680,15 @@
       document.getElementById('modal-backdrop').onclick = (e) => {
         if (e.target.id === 'modal-backdrop') closeModal();
       };
-      document.getElementById('confirm-ok-btn').onclick = () => {
+      document.getElementById('confirm-ok-btn').onclick = async () => {
         closeModal();
-        if (typeof onConfirm === 'function') onConfirm();
+        if (typeof onConfirm === 'function') await onConfirm();
       };
     }
 
     // ---------------------------------------------------------------------------
-    // 4. LOGIKA PERHITUNGAN & HELPER DOMAIN
+    // 5. LOGIKA DOMAIN & HELPER STATISTIK
     // ---------------------------------------------------------------------------
-    /** Menghitung statistik kehadiran untuk seorang santri */
     function getAttendanceStats(santriId) {
       const records = appData.presensi.filter((p) => p.santriId === santriId);
       const total = records.length;
@@ -617,7 +700,6 @@
       return { total, hadir, izin, sakit, alfa, persen };
     }
 
-    /** Mendapatkan bacaan / setoran personal terakhir dari seorang santri */
     function getLatestSetoran(santriId) {
       const list = appData.setoran
         .filter((s) => s.santriId === santriId)
@@ -628,7 +710,6 @@
       return list[0] || null;
     }
 
-    /** Menggabungkan setoran personal & kegiatan kelas untuk linimasa santri */
     function getSantriTimeline(santri) {
       const personalItems = appData.setoran
         .filter((s) => s.santriId === santri.id)
@@ -664,7 +745,6 @@
       });
     }
 
-    /** Badge gaya minimalis untuk status setoran */
     function renderStatusBadge(status) {
       if (status === 'Lancar') {
         return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Lancar</span>`;
@@ -679,12 +759,8 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 5. HASH ROUTER (#/, #/ustaz, #/pantau/:token)
+    // 6. HASH ROUTER (#/, #/ustaz, #/pantau/:token)
     // ---------------------------------------------------------------------------
-    function navigate(hash) {
-      window.location.hash = hash;
-    }
-
     function parseRoute() {
       const raw = window.location.hash || '#/';
       const cleaned = raw.replace(/^#/, '');
@@ -701,35 +777,82 @@
       return { page: 'landing' };
     }
 
-    function renderRoute() {
-      closeModal();
-      const route = parseRoute();
-      window.scrollTo({ top: 0, behavior: 'instant' });
+    function renderLoadingScreen() {
+      const app = document.getElementById('app');
+      app.innerHTML = `
+        <div class="min-h-screen flex flex-col items-center justify-center p-6 bg-[#FAFAFA] text-center">
+          <div class="w-11 h-11 rounded-2xl bg-brand text-white flex items-center justify-center mb-4">
+            <i data-lucide="book-open-check" class="w-6 h-6"></i>
+          </div>
+          <p class="text-sm font-semibold text-slate-800">Menghubungkan ke JejakSantri...</p>
+          <p class="text-xs text-slate-500 mt-1">Menyinkronkan data TPQ secara real-time</p>
+        </div>
+      `;
+      refreshIcons();
+    }
 
+    function renderErrorScreen(message) {
+      const app = document.getElementById('app');
+      app.innerHTML = `
+        <div class="min-h-screen flex flex-col items-center justify-center p-6 bg-[#FAFAFA]">
+          <div class="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-7 text-center shadow-sm">
+            <div class="w-12 h-12 rounded-2xl bg-red-50 text-red-600 border border-red-200 flex items-center justify-center mx-auto mb-4">
+              <i data-lucide="wifi-off" class="w-6 h-6"></i>
+            </div>
+            <h1 class="text-base font-bold text-slate-900">Koneksi Belum Tersedia</h1>
+            <p class="text-sm text-slate-600 mt-2 leading-relaxed">${escapeHTML(message)}</p>
+            <button type="button" onclick="window.location.reload()" class="mt-5 px-4 py-2.5 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition">
+              Muat Ulang Halaman
+            </button>
+          </div>
+        </div>
+      `;
+      refreshIcons();
+    }
+
+    function renderRoute(scrollTop = true) {
+      if (cloudError) {
+        renderErrorScreen(cloudError);
+        return;
+      }
+      if (!isCloudReady) {
+        renderLoadingScreen();
+        return;
+      }
+
+      if (scrollTop) {
+        closeModal();
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }
+
+      const route = parseRoute();
       if (route.page === 'landing') {
         renderLanding();
       } else if (route.page === 'ustaz') {
-        renderUstazPanel();
+        if (!uiState.isUstazUnlocked) {
+          renderUstazPinGate();
+        } else {
+          renderUstazPanel();
+        }
       } else if (route.page === 'wali') {
         renderWaliPortal(route.token);
       }
       refreshIcons();
     }
 
-    window.addEventListener('hashchange', renderRoute);
+    window.addEventListener('hashchange', () => renderRoute(true));
 
     // ---------------------------------------------------------------------------
-    // 6. HALAMAN DEPAN (DEMO PORTOFOLIO) — #/
+    // 7. HALAMAN DEPAN OPERASIONAL (#/)
     // ---------------------------------------------------------------------------
     function renderLanding() {
       const app = document.getElementById('app');
-      const demoSantri = appData.santri[0] || null;
-      const demoPortalHash = demoSantri ? `#/pantau/${demoSantri.token}` : '#/pantau/demo-invalid';
-      const demoStats = demoSantri ? getAttendanceStats(demoSantri.id) : { persen: 0 };
-      const demoLast = demoSantri ? getLatestSetoran(demoSantri.id) : null;
+      const cfg = appData.settings;
+      const totalSantri = appData.santri.length;
+      const totalHalaqah = getHalaqahList().length;
 
       app.innerHTML = `
-        <!-- Navbar Minimalis -->
+        <!-- Navbar -->
         <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
           <div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
             <a href="#/" class="flex items-center gap-2.5">
@@ -738,12 +861,16 @@
               </div>
               <div>
                 <span class="font-bold text-slate-900 tracking-tight text-base block leading-none">JejakSantri</span>
-                <span class="text-[11px] text-slate-500 font-medium">Buku Penghubung TPQ</span>
+                <span class="text-[11px] text-slate-500 font-medium">${escapeHTML(cfg.namaTpq)}</span>
               </div>
             </a>
             <div class="flex items-center gap-2">
+              <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-brand">
+                <span class="w-1.5 h-1.5 rounded-full bg-brand"></span>
+                Online Real-Time
+              </span>
               <a href="#/ustaz" class="px-3.5 py-2 text-xs sm:text-sm font-medium text-white bg-brand hover:bg-brand-hover rounded-xl transition">
-                Panel Ustaz
+                Masuk Panel Ustaz
               </a>
             </div>
           </div>
@@ -752,116 +879,118 @@
         <!-- Konten Utama -->
         <main class="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-14">
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
-            <!-- Kolom Kiri: Penjelasan & Aksi -->
+            <!-- Kolom Kiri -->
             <div class="lg:col-span-7 space-y-6">
               <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-brand text-xs font-medium">
-                <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
-                <span>Digitalisasi Buku Prestasi & Presensi TPQ</span>
+                <i data-lucide="shield-check" class="w-3.5 h-3.5"></i>
+                <span>Buku Penghubung Digital — ${escapeHTML(cfg.namaTpq)}</span>
               </div>
 
               <h1 class="text-3xl sm:text-4xl font-bold text-slate-900 tracking-tight leading-tight">
-                Pantau Perkembangan Mengaji Santri Lebih Mudah & Transparan.
+                Pantau Setoran Mengaji & Kehadiran Santri Secara Real-Time.
               </h1>
 
               <p class="text-slate-600 text-sm sm:text-base leading-relaxed max-w-xl">
-                Gantikan buku penghubung kertas yang mudah hilang. Ustaz cukup mencatat setoran dan presensi dari HP, lalu wali santri memantau langsung lewat tautan atau pemindaian QR Code tanpa perlu membuat akun.
+                Seluruh catatan setoran, presensi harian, dan kegiatan kelas yang dicatat oleh ${escapeHTML(cfg.namaUstaz)} langsung tersimpan aman dan dapat dipantau wali santri dari HP masing-masing.
               </p>
 
-              <!-- 2 Tombol Aksi Utama -->
+              <!-- Statistik Ringkas TPQ -->
+              <div class="flex flex-wrap items-center gap-4 pt-1 text-xs sm:text-sm text-slate-600">
+                <div class="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl">
+                  <i data-lucide="users" class="w-4 h-4 text-brand"></i>
+                  <span><strong class="text-slate-900">${totalSantri}</strong> Santri Terdaftar</span>
+                </div>
+                <div class="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl">
+                  <i data-lucide="layers" class="w-4 h-4 text-brand"></i>
+                  <span><strong class="text-slate-900">${totalHalaqah}</strong> Halaqah Aktif</span>
+                </div>
+              </div>
+
+              <!-- Tombol Aksi -->
               <div class="flex flex-col sm:flex-row gap-3 pt-1">
                 <a href="#/ustaz" class="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition">
-                  <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
-                  <span>Masuk Panel Ustaz (Demo)</span>
+                  <i data-lucide="lock" class="w-4 h-4"></i>
+                  <span>Masuk Panel Ustaz</span>
                 </a>
-                <a href="${demoPortalHash}" class="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition">
-                  <i data-lucide="user-check" class="w-4 h-4 text-brand"></i>
-                  <span>Lihat Portal Wali Santri</span>
+                <a href="https://wa.me/${formatWaNumber(cfg.waUstaz)}?text=${encodeURIComponent(`Assalamu'alaikum ${cfg.namaUstaz}, saya ingin menanyakan Kartu QR / Kode Akses JejakSantri.`)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition">
+                  <i data-lucide="message-circle" class="w-4 h-4 text-brand"></i>
+                  <span>Hubungi Pengajar TPQ</span>
                 </a>
               </div>
             </div>
 
-            <!-- Kolom Kanan: Kartu Santri Contoh dengan QR Aktif -->
+            <!-- Kolom Kanan: Kartu Akses Portal Wali via Kode Token -->
             <div class="lg:col-span-5">
-              ${demoSantri ? `
-                <div class="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-                  <div class="flex items-center justify-between pb-4 border-b border-slate-100">
-                    <div class="flex items-center gap-2">
-                      <div class="w-7 h-7 rounded-lg bg-emerald-50 text-brand flex items-center justify-center">
-                        <i data-lucide="qr-code" class="w-4 h-4"></i>
-                      </div>
-                      <div>
-                        <p class="text-xs font-semibold text-slate-900 uppercase tracking-wider">Kartu Pantau Santri</p>
-                        <p class="text-[11px] text-slate-500">${escapeHTML(USTAZ_CONFIG.namaTpq)}</p>
-                      </div>
-                    </div>
-                    <span class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium">${escapeHTML(demoSantri.halaqah)}</span>
+              <div class="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+                <div class="flex items-center gap-2.5 pb-4 border-b border-slate-100">
+                  <div class="w-9 h-9 rounded-xl bg-emerald-50 text-brand flex items-center justify-center shrink-0">
+                    <i data-lucide="qr-code" class="w-5 h-5"></i>
                   </div>
-
-                  <div class="py-5 flex flex-col items-center text-center">
-                    <a href="${demoPortalHash}" title="Klik untuk membuka Portal Wali Santri" class="group block p-3.5 bg-white border border-slate-200 rounded-2xl hover:border-brand transition">
-                      <div id="landing-demo-qr" class="qr-container w-[156px] h-[156px] flex items-center justify-center"></div>
-                    </a>
-                    <p class="mt-3 text-base font-bold text-slate-900">${escapeHTML(demoSantri.nama)}</p>
-                    <p class="text-xs text-slate-500">Wali: ${escapeHTML(demoSantri.namaWali)}</p>
-                    <p class="mt-2 text-[11px] text-brand font-medium flex items-center gap-1">
-                      <i data-lucide="mouse-pointer-click" class="w-3.5 h-3.5"></i>
-                      <span>Pindai QR atau klik kartu untuk pratinjau portal</span>
-                    </p>
-                  </div>
-
-                  <div class="pt-4 border-t border-slate-100 grid grid-cols-2 gap-3 text-left">
-                    <div class="p-2.5 rounded-xl bg-[#FAFAFA] border border-slate-100">
-                      <p class="text-[11px] text-slate-500">Bacaan Terakhir</p>
-                      <p class="text-xs font-semibold text-slate-800 truncate mt-0.5">${demoLast ? escapeHTML(demoLast.jilidSurah) : '-'}</p>
-                    </div>
-                    <div class="p-2.5 rounded-xl bg-[#FAFAFA] border border-slate-100">
-                      <p class="text-[11px] text-slate-500">Kehadiran</p>
-                      <p class="text-xs font-semibold text-brand mt-0.5">${demoStats.persen}% Hadir</p>
-                    </div>
+                  <div>
+                    <h2 class="text-sm font-bold text-slate-900">Akses Portal Wali Santri</h2>
+                    <p class="text-xs text-slate-500">Pindai Kartu QR dari Ustaz atau masukkan kode token santri.</p>
                   </div>
                 </div>
-              ` : ''}
+
+                <form id="form-cek-token" class="mt-5 space-y-4">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1.5">Kode Token Santri (12 Karakter)</label>
+                    <input type="text" id="input-token-wali" required placeholder="Contoh: Ab3Kd9Pq2XyZ" class="w-full px-3.5 py-2.5 text-sm font-mono bg-[#FAFAFA] border border-slate-200 rounded-xl focus:outline-none focus:border-brand focus:bg-white transition" />
+                  </div>
+                  <button type="submit" class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition flex items-center justify-center gap-2">
+                    <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                    <span>Buka Buku Penghubung</span>
+                  </button>
+                </form>
+
+                <div class="mt-5 pt-4 border-t border-slate-100 text-xs text-slate-500 leading-relaxed">
+                  <p class="flex items-start gap-2">
+                    <i data-lucide="info" class="w-4 h-4 text-brand shrink-0 mt-0.5"></i>
+                    <span>Wali santri tidak perlu mendaftar akun. Cukup pindai QR Code pada kartu santri atau klik tautan yang dikirim Ustaz via WhatsApp.</span>
+                  </p>
+                </div>
+              </div>
             </div>
           </div>
 
-          <!-- Penjelasan Singkat 3 Langkah -->
+          <!-- Alur 3 Langkah -->
           <section class="mt-14 pt-10 border-t border-slate-200">
             <div class="text-center max-w-xl mx-auto mb-8">
-              <h2 class="text-lg sm:text-xl font-bold text-slate-900">Cara Kerja dalam 3 Langkah Sederhana</h2>
-              <p class="text-sm text-slate-500 mt-1">Dirancang ringan agar bisa langsung dipakai oleh seluruh pengajar TPQ.</p>
+              <h2 class="text-lg sm:text-xl font-bold text-slate-900">Alur Penggunaan JejakSantri</h2>
+              <p class="text-sm text-slate-500 mt-1">Praktis digunakan setiap hari oleh pengajar dan orang tua santri.</p>
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-3 gap-5">
               <div class="bg-white border border-slate-200 rounded-2xl p-5">
-                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center font-bold text-sm mb-4">
+                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center mb-4">
                   <i data-lucide="clipboard-edit" class="w-5 h-5"></i>
                 </div>
                 <p class="text-xs font-semibold text-brand uppercase tracking-wider">Langkah 1</p>
                 <h3 class="text-base font-bold text-slate-900 mt-1">Ustaz Catat</h3>
                 <p class="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                  Tandai presensi dalam 1 klik, catat setoran Iqro/Al-Qur'an/Hafalan personal, atau kirim kegiatan kelas sekaligus.
+                  Tandai presensi 1-klik, catat setoran Iqro/Al-Qur'an/Hafalan/Adab, atau kirim kegiatan kelas langsung dari HP.
                 </p>
               </div>
 
               <div class="bg-white border border-slate-200 rounded-2xl p-5">
-                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center font-bold text-sm mb-4">
+                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center mb-4">
                   <i data-lucide="share-2" class="w-5 h-5"></i>
                 </div>
                 <p class="text-xs font-semibold text-brand uppercase tracking-wider">Langkah 2</p>
                 <h3 class="text-base font-bold text-slate-900 mt-1">Bagikan QR</h3>
                 <p class="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                  Setiap santri memiliki token QR unik 12 karakter. Bagikan kartu QR atau kirim tautan langsung via WhatsApp wali.
+                  Bagikan Kartu QR unik atau kirim tautan pantau langsung ke WhatsApp masing-masing wali santri.
                 </p>
               </div>
 
               <div class="bg-white border border-slate-200 rounded-2xl p-5">
-                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center font-bold text-sm mb-4">
+                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center mb-4">
                   <i data-lucide="smartphone" class="w-5 h-5"></i>
                 </div>
                 <p class="text-xs font-semibold text-brand uppercase tracking-wider">Langkah 3</p>
                 <h3 class="text-base font-bold text-slate-900 mt-1">Wali Pantau</h3>
                 <p class="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                  Orang tua cukup memindai QR untuk melihat linimasa mengaji, persentase hadir, dan mencetak rapor PDF kapan saja.
+                  Orang tua memantau perkembangan mengaji anak secara real-time dan dapat mencetak rapor PDF kapan saja.
                 </p>
               </div>
             </div>
@@ -871,62 +1000,121 @@
         <!-- Footer -->
         <footer class="border-t border-slate-200 bg-white py-5">
           <div class="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <p>&copy; ${new Date().getFullYear()} JejakSantri — Aplikasi Demo Portofolio Buku Penghubung TPQ.</p>
-            <p>Data tersimpan otomatis di browser Anda (localStorage).</p>
+            <p>&copy; ${new Date().getFullYear()} JejakSantri — ${escapeHTML(cfg.namaTpq)}.</p>
+            <p>Sistem Buku Penghubung Digital TPQ Real-Time.</p>
           </div>
         </footer>
       `;
 
-      // Render QR Code aktif untuk kartu demo
-      if (demoSantri) {
-        const qrEl = document.getElementById('landing-demo-qr');
-        if (qrEl && typeof QRCode !== 'undefined') {
-          qrEl.innerHTML = '';
-          new QRCode(qrEl, {
-            text: getPortalUrl(demoSantri.token),
-            width: 150,
-            height: 150,
-            colorDark: '#0f172a',
-            colorLight: '#ffffff',
-            correctLevel: QRCode.CorrectLevel.M,
-          });
-        }
-      }
+      document.getElementById('form-cek-token').onsubmit = (e) => {
+        e.preventDefault();
+        const token = document.getElementById('input-token-wali').value.trim();
+        if (!token) return;
+        window.location.hash = `#/pantau/${encodeURIComponent(token)}`;
+      };
     }
 
     // ---------------------------------------------------------------------------
-    // 7. PANEL USTAZ (#/ustaz)
+    // 8. GERBANG PIN PANEL USTAZ (KEAMANAN AKSES PENGELOLA)
+    // ---------------------------------------------------------------------------
+    function renderUstazPinGate() {
+      const app = document.getElementById('app');
+      const cfg = appData.settings;
+      const isDefaultPin = cfg.pinUstaz === DEFAULT_SETTINGS.pinUstaz;
+
+      app.innerHTML = `
+        <div class="min-h-screen flex flex-col items-center justify-center p-5 bg-[#FAFAFA]">
+          <div class="bg-white border border-slate-200 rounded-2xl max-w-sm w-full p-6 sm:p-7 shadow-sm">
+            <div class="text-center">
+              <div class="w-12 h-12 rounded-2xl bg-emerald-50 text-brand border border-emerald-200 flex items-center justify-center mx-auto mb-3.5">
+                <i data-lucide="lock" class="w-5 h-5"></i>
+              </div>
+              <h1 class="text-lg font-bold text-slate-900">Masuk Panel Ustaz</h1>
+              <p class="text-xs text-slate-500 mt-1">${escapeHTML(cfg.namaTpq)}</p>
+            </div>
+
+            <form id="form-pin-ustaz" class="mt-6 space-y-4">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1.5">Masukkan PIN Pengelola</label>
+                <input type="password" id="input-pin-ustaz" inputmode="numeric" required autocomplete="off" placeholder="••••••" class="w-full px-4 py-3 text-center text-lg tracking-[0.35em] font-mono bg-[#FAFAFA] border border-slate-200 rounded-xl focus:outline-none focus:border-brand focus:bg-white transition" />
+              </div>
+
+              ${isDefaultPin ? `
+                <div class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-[11px] text-emerald-800 leading-relaxed">
+                  <strong>PIN Awal:</strong> <span class="font-mono font-bold">123456</span>. Anda dapat mengganti PIN ini kapan saja melalui menu <strong>Pengaturan TPQ</strong>.
+                </div>
+              ` : ''}
+
+              <button type="submit" class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition">
+                Buka Panel Ustaz
+              </button>
+            </form>
+
+            <div class="mt-5 text-center">
+              <a href="#/" class="text-xs font-medium text-slate-500 hover:text-slate-800">
+                &larr; Kembali ke Halaman Depan
+              </a>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const inputPin = document.getElementById('input-pin-ustaz');
+      if (inputPin) inputPin.focus();
+
+      document.getElementById('form-pin-ustaz').onsubmit = (e) => {
+        e.preventDefault();
+        const entered = inputPin.value.trim();
+        if (entered === String(cfg.pinUstaz || DEFAULT_SETTINGS.pinUstaz)) {
+          uiState.isUstazUnlocked = true;
+          showToast('Berhasil masuk ke Panel Ustaz.');
+          renderRoute();
+        } else {
+          showToast('PIN salah. Silakan coba lagi.', 'error');
+          inputPin.value = '';
+          inputPin.focus();
+        }
+      };
+    }
+
+    // ---------------------------------------------------------------------------
+    // 9. PANEL USTAZ (#/ustaz)
     // ---------------------------------------------------------------------------
     function renderUstazPanel() {
       const app = document.getElementById('app');
+      const cfg = appData.settings;
       const navItems = [
         { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard' },
         { id: 'santri', label: 'Data Santri & QR', icon: 'users' },
         { id: 'presensi', label: 'Presensi 1-Klik', icon: 'check-square' },
         { id: 'setoran', label: 'Setoran & Kegiatan', icon: 'book-open' },
+        { id: 'pengaturan', label: 'Pengaturan TPQ', icon: 'settings' },
       ];
 
       app.innerHTML = `
-        <!-- Top Header Mobile & Desktop -->
         <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
           <div class="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-            <div class="flex items-center gap-3">
+            <div class="flex items-center gap-3 min-w-0">
               <a href="#/" class="w-9 h-9 rounded-xl bg-brand text-white flex items-center justify-center shrink-0" title="Ke Halaman Depan">
                 <i data-lucide="book-open-check" class="w-5 h-5"></i>
               </a>
-              <div>
-                <h1 class="font-bold text-slate-900 text-sm sm:text-base leading-tight">Panel Ustaz — JejakSantri</h1>
-                <p class="text-[11px] text-slate-500">${escapeHTML(USTAZ_CONFIG.namaTpq)}</p>
+              <div class="min-w-0">
+                <h1 class="font-bold text-slate-900 text-sm sm:text-base leading-tight truncate">Panel Ustaz — JejakSantri</h1>
+                <p class="text-[11px] text-slate-500 truncate">${escapeHTML(cfg.namaTpq)}</p>
               </div>
             </div>
-            <div class="flex items-center gap-2">
-              <button type="button" id="btn-reset-demo" class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition" title="Kembalikan data contoh awal">
-                <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
-                <span>Reset Demo</span>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-brand">
+                <span class="w-1.5 h-1.5 rounded-full bg-brand"></span>
+                Tersinkronisasi
+              </span>
+              <button type="button" id="btn-lock-ustaz" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition" title="Kunci Panel Ustaz">
+                <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+                <span class="hidden sm:inline">Kunci</span>
               </button>
               <a href="#/" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition">
                 <i data-lucide="home" class="w-3.5 h-3.5"></i>
-                <span>Beranda</span>
+                <span class="hidden sm:inline">Beranda</span>
               </a>
             </div>
           </div>
@@ -951,11 +1139,9 @@
           </div>
         </header>
 
-        <!-- Konten Sub-Menu Panel Ustaz -->
         <main id="ustaz-content" class="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8"></main>
       `;
 
-      // Event listener tab navigasi
       document.querySelectorAll('.ustaz-tab-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           uiState.ustazTab = btn.getAttribute('data-ustaz-tab');
@@ -964,27 +1150,12 @@
         });
       });
 
-      // Reset data demo
-      const resetDemoBtn = document.getElementById('btn-reset-demo');
-      if (resetDemoBtn) {
-        resetDemoBtn.addEventListener('click', () => {
-          openConfirmModal({
-            title: 'Reset Data Demo?',
-            description: 'Semua perubahan yang Anda buat akan dihapus dan dikembalikan ke 6 santri contoh awal beserta riwayatnya.',
-            confirmLabel: 'Ya, Reset Data',
-            danger: true,
-            onConfirm: () => {
-              appData = createSeedData();
-              saveData(appData);
-              showToast('Data demo berhasil dikembalikan ke kondisi awal.');
-              renderUstazPanel();
-              refreshIcons();
-            },
-          });
-        });
-      }
+      document.getElementById('btn-lock-ustaz').onclick = () => {
+        uiState.isUstazUnlocked = false;
+        showToast('Panel Ustaz dikunci.');
+        renderRoute();
+      };
 
-      // Render konten aktif
       if (uiState.ustazTab === 'dashboard') {
         renderUstazDashboard();
       } else if (uiState.ustazTab === 'santri') {
@@ -993,25 +1164,24 @@
         renderUstazPresensi();
       } else if (uiState.ustazTab === 'setoran') {
         renderUstazSetoran();
+      } else if (uiState.ustazTab === 'pengaturan') {
+        renderUstazPengaturan();
       }
       refreshIcons();
     }
 
     // ---------------------------------------------------------------------------
-    // 7A. SUB-MENU: DASHBOARD USTAZ
+    // 9A. SUB-MENU: DASHBOARD USTAZ
     // ---------------------------------------------------------------------------
     function renderUstazDashboard() {
       const container = document.getElementById('ustaz-content');
       const today = getLocalDateISO(0);
+      const halaqahList = getHalaqahList();
 
       const totalSantri = appData.santri.length;
       const setoranHariIni = appData.setoran.filter((s) => s.tanggal === today);
       const hadirHariIni = appData.presensi.filter((p) => p.tanggal === today && p.status === 'Hadir').length;
 
-      // Daftar santri yang perlu perhatian:
-      // 1) Setoran terakhir berstatus "Ulangi", ATAU
-      // 2) Kehadiran < 75%, ATAU
-      // 3) Belum punya catatan setoran sama sekali
       const perhatianList = appData.santri
         .map((s) => {
           const last = getLatestSetoran(s.id);
@@ -1030,15 +1200,13 @@
         })
         .filter((item) => item.alasan.length > 0);
 
-      // Ringkasan per halaqah
-      const halaqahCounts = HALAQAH_LIST.map((h) => ({
+      const halaqahCounts = halaqahList.map((h) => ({
         nama: h,
         jumlah: appData.santri.filter((s) => s.halaqah === h).length,
       }));
 
       container.innerHTML = `
         <div class="space-y-6">
-          <!-- Header Salam -->
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 class="text-xl font-bold text-slate-900">Ringkasan Hari Ini</h2>
@@ -1056,7 +1224,29 @@
             </div>
           </div>
 
-          <!-- 3 Kartu Statistik Utama -->
+          ${totalSantri === 0 ? `
+            <div class="bg-white border border-emerald-200 rounded-2xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div class="flex items-start gap-3">
+                <div class="w-10 h-10 rounded-xl bg-emerald-50 text-brand flex items-center justify-center shrink-0">
+                  <i data-lucide="sparkles" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <h3 class="text-base font-bold text-slate-900">Selamat Datang di JejakSantri!</h3>
+                  <p class="text-sm text-slate-600 mt-0.5">Mulai dengan mengatur profil TPQ atau langsung tambahkan data santri pertama Anda.</p>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-2 shrink-0">
+                <button type="button" id="btn-onboard-settings" class="px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl">
+                  Atur Profil TPQ
+                </button>
+                <button type="button" id="btn-onboard-add" class="px-3.5 py-2 text-xs sm:text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl">
+                  + Tambah Santri Pertama
+                </button>
+              </div>
+            </div>
+          ` : ''}
+
+          <!-- 3 Kartu Statistik -->
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div class="bg-white border border-slate-200 rounded-2xl p-5">
               <div class="flex items-center justify-between">
@@ -1066,7 +1256,7 @@
                 </div>
               </div>
               <p class="text-3xl font-bold text-slate-900 mt-3">${totalSantri}</p>
-              <p class="text-xs text-slate-500 mt-1">Tersebar di ${HALAQAH_LIST.length} halaqah aktif</p>
+              <p class="text-xs text-slate-500 mt-1">Tersebar di ${halaqahList.length} halaqah aktif</p>
             </div>
 
             <div class="bg-white border border-slate-200 rounded-2xl p-5">
@@ -1092,9 +1282,8 @@
             </div>
           </div>
 
-          <!-- Grid Bawah: Santri Perlu Perhatian & Sebaran Halaqah -->
+          <!-- Grid Bawah -->
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <!-- Santri Perlu Perhatian -->
             <div class="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-5">
               <div class="flex items-center justify-between mb-4">
                 <div>
@@ -1110,8 +1299,8 @@
               ${perhatianList.length === 0 ? `
                 <div class="py-8 text-center border border-dashed border-slate-200 rounded-xl">
                   <i data-lucide="check-circle-2" class="w-8 h-8 text-brand mx-auto mb-2"></i>
-                  <p class="text-sm font-medium text-slate-800">Alhamdulillah, semua santri terpantau baik!</p>
-                  <p class="text-xs text-slate-500 mt-1">Tidak ada santri yang memerlukan perhatian khusus saat ini.</p>
+                  <p class="text-sm font-medium text-slate-800">${totalSantri === 0 ? 'Belum ada data santri' : 'Alhamdulillah, semua santri terpantau baik!'}</p>
+                  <p class="text-xs text-slate-500 mt-1">${totalSantri === 0 ? 'Tambahkan santri di menu Data Santri & QR.' : 'Tidak ada santri yang memerlukan perhatian khusus saat ini.'}</p>
                 </div>
               ` : `
                 <div class="divide-y divide-slate-100">
@@ -1138,7 +1327,6 @@
               `}
             </div>
 
-            <!-- Ringkasan Halaqah -->
             <div class="lg:col-span-4 bg-white border border-slate-200 rounded-2xl p-5">
               <h3 class="text-base font-bold text-slate-900 mb-1">Sebaran Halaqah</h3>
               <p class="text-xs text-slate-500 mb-4">Jumlah santri aktif di tiap kelompok belajar.</p>
@@ -1163,6 +1351,22 @@
         </div>
       `;
 
+      const onboardSettings = document.getElementById('btn-onboard-settings');
+      if (onboardSettings) {
+        onboardSettings.onclick = () => {
+          uiState.ustazTab = 'pengaturan';
+          renderUstazPanel();
+        };
+      }
+      const onboardAdd = document.getElementById('btn-onboard-add');
+      if (onboardAdd) {
+        onboardAdd.onclick = () => {
+          uiState.ustazTab = 'santri';
+          renderUstazPanel();
+          openSantriFormModal(null);
+        };
+      }
+
       document.getElementById('quick-presensi').onclick = () => {
         uiState.ustazTab = 'presensi';
         renderUstazPanel();
@@ -1183,10 +1387,11 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 7B. SUB-MENU: DATA SANTRI & QR
+    // 9B. SUB-MENU: DATA SANTRI & QR
     // ---------------------------------------------------------------------------
     function renderUstazSantri() {
       const container = document.getElementById('ustaz-content');
+      const halaqahList = getHalaqahList();
       const query = uiState.santriSearch.trim().toLowerCase();
 
       const filtered = appData.santri.filter((s) => {
@@ -1201,7 +1406,6 @@
 
       container.innerHTML = `
         <div class="space-y-5">
-          <!-- Bar Atas -->
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 class="text-xl font-bold text-slate-900">Data Santri & Kartu QR</h2>
@@ -1213,7 +1417,6 @@
             </button>
           </div>
 
-          <!-- Filter & Pencarian -->
           <div class="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row gap-3">
             <div class="relative flex-1">
               <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
@@ -1221,16 +1424,15 @@
             </div>
             <select id="select-filter-halaqah" class="px-3.5 py-2 text-sm bg-[#FAFAFA] border border-slate-200 rounded-xl focus:outline-none focus:border-brand focus:bg-white">
               <option value="Semua" ${uiState.santriFilterHalaqah === 'Semua' ? 'selected' : ''}>Semua Halaqah</option>
-              ${HALAQAH_LIST.map((h) => `<option value="${h}" ${uiState.santriFilterHalaqah === h ? 'selected' : ''}>${h}</option>`).join('')}
+              ${halaqahList.map((h) => `<option value="${escapeHTML(h)}" ${uiState.santriFilterHalaqah === h ? 'selected' : ''}>${escapeHTML(h)}</option>`).join('')}
             </select>
           </div>
 
-          <!-- Daftar Santri -->
           ${filtered.length === 0 ? `
             <div class="bg-white border border-slate-200 rounded-2xl p-10 text-center">
               <i data-lucide="users" class="w-10 h-10 text-slate-300 mx-auto mb-3"></i>
-              <p class="text-sm font-semibold text-slate-800">Tidak ada data santri yang cocok</p>
-              <p class="text-xs text-slate-500 mt-1">Ubah filter pencarian atau tambahkan santri baru.</p>
+              <p class="text-sm font-semibold text-slate-800">${appData.santri.length === 0 ? 'Belum ada santri terdaftar' : 'Tidak ada santri yang cocok'}</p>
+              <p class="text-xs text-slate-500 mt-1">${appData.santri.length === 0 ? 'Klik tombol "Tambah Santri" di atas untuk mendaftarkan santri pertama.' : 'Coba ubah kata kunci pencarian atau filter halaqah.'}</p>
             </div>
           ` : `
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1253,7 +1455,7 @@
                       <div class="mt-4 pt-3 border-t border-slate-100 grid grid-cols-2 gap-2 text-xs">
                         <div>
                           <span class="text-slate-400 block">Bacaan Terakhir</span>
-                          <span class="font-medium text-slate-800">${last ? `${escapeHTML(last.jilidSurah)}` : 'Belum ada'}</span>
+                          <span class="font-medium text-slate-800">${last ? escapeHTML(last.jilidSurah) : 'Belum ada'}</span>
                         </div>
                         <div>
                           <span class="text-slate-400 block">Kehadiran</span>
@@ -1285,14 +1487,12 @@
         </div>
       `;
 
-      // Event listeners
       document.getElementById('btn-add-santri').onclick = () => openSantriFormModal(null);
 
       const searchInput = document.getElementById('input-search-santri');
       searchInput.addEventListener('input', (e) => {
         uiState.santriSearch = e.target.value;
         renderUstazSantri();
-        // Kembalikan fokus ke input pencarian
         const el = document.getElementById('input-search-santri');
         if (el) {
           el.focus();
@@ -1325,17 +1525,12 @@
           if (!s) return;
           openConfirmModal({
             title: `Hapus Santri "${s.nama}"?`,
-            description: 'Data biodata, presensi, dan catatan setoran santri ini akan dihapus permanen dan tautan QR tidak akan berlaku lagi.',
+            description: 'Biodata, presensi, dan catatan setoran santri ini akan dihapus permanen dan tautan QR tidak akan berlaku lagi.',
             confirmLabel: 'Hapus Santri',
             danger: true,
-            onConfirm: () => {
-              appData.santri = appData.santri.filter((item) => item.id !== id);
-              appData.presensi = appData.presensi.filter((p) => p.santriId !== id);
-              appData.setoran = appData.setoran.filter((st) => st.santriId !== id);
-              saveData(appData);
-              showToast(`Santri "${s.nama}" berhasil dihapus.`);
-              renderUstazSantri();
-              refreshIcons();
+            onConfirm: async () => {
+              const ok = await deleteSantriFromCloud(id);
+              if (ok) showToast(`Santri "${s.nama}" berhasil dihapus.`);
             },
           });
         };
@@ -1344,7 +1539,9 @@
 
     /** Modal Tambah / Edit Santri */
     function openSantriFormModal(santri) {
+      uiState.activeModal = 'santriForm';
       const isEdit = Boolean(santri);
+      const halaqahList = getHalaqahList();
       const root = document.getElementById('modal-root');
 
       root.innerHTML = `
@@ -1366,7 +1563,7 @@
               <div>
                 <label class="block text-xs font-semibold text-slate-700 mb-1.5">Halaqah *</label>
                 <select id="field-halaqah" required class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-brand">
-                  ${HALAQAH_LIST.map((h) => `<option value="${h}" ${isEdit && santri.halaqah === h ? 'selected' : ''}>${h}</option>`).join('')}
+                  ${halaqahList.map((h) => `<option value="${escapeHTML(h)}" ${isEdit && santri.halaqah === h ? 'selected' : ''}>${escapeHTML(h)}</option>`).join('')}
                 </select>
               </div>
 
@@ -1382,7 +1579,7 @@
 
               <div class="pt-2 flex items-center justify-end gap-2.5">
                 <button type="button" id="cancel-santri-modal" class="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl">Batal</button>
-                <button type="submit" class="px-4 py-2 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl">
+                <button type="submit" id="submit-santri-btn" class="px-4 py-2 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl">
                   ${isEdit ? 'Simpan Perubahan' : 'Simpan Santri'}
                 </button>
               </div>
@@ -1398,7 +1595,7 @@
         if (e.target.id === 'modal-backdrop') closeModal();
       };
 
-      document.getElementById('form-santri').onsubmit = (e) => {
+      document.getElementById('form-santri').onsubmit = async (e) => {
         e.preventDefault();
         const nama = document.getElementById('field-nama').value.trim();
         const halaqah = document.getElementById('field-halaqah').value;
@@ -1410,41 +1607,47 @@
           return;
         }
 
-        if (isEdit) {
-          const idx = appData.santri.findIndex((item) => item.id === santri.id);
-          if (idx !== -1) {
-            appData.santri[idx] = { ...appData.santri[idx], nama, halaqah, namaWali, noWa };
-          }
-          showToast('Data santri berhasil diperbarui.');
-        } else {
-          appData.santri.unshift({
-            id: generateId('snt'),
-            nama,
-            halaqah,
-            namaWali,
-            noWa,
-            token: generateToken(12),
-            createdAt: getLocalDateISO(0),
-          });
-          showToast('Santri baru berhasil ditambahkan beserta token QR.');
-        }
+        const submitBtn = document.getElementById('submit-santri-btn');
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Menyimpan...';
 
-        saveData(appData);
-        closeModal();
-        renderUstazSantri();
-        refreshIcons();
+        const payload = isEdit
+          ? { id: santri.id, nama, halaqah, namaWali, noWa }
+          : {
+              id: generateId('snt'),
+              nama,
+              halaqah,
+              namaWali,
+              noWa,
+              token: generateToken(12),
+              createdAt: getLocalDateISO(0),
+              createdAtMs: Date.now(),
+            };
+
+        const ok = await saveSantriToCloud(payload, isEdit);
+        if (ok) {
+          closeModal();
+          showToast(isEdit ? 'Data santri berhasil diperbarui.' : 'Santri baru berhasil ditambahkan beserta token QR.');
+          renderUstazSantri();
+          refreshIcons();
+        } else {
+          submitBtn.disabled = false;
+          submitBtn.textContent = isEdit ? 'Simpan Perubahan' : 'Simpan Santri';
+        }
       };
     }
 
-    /** Modal Kartu QR Santri (Pratinjau, Salin Tautan, Kirim WA, Reset QR) */
+    /** Modal Kartu QR Santri */
     function openQRCardModal(santriId) {
       const santri = appData.santri.find((s) => s.id === santriId);
       if (!santri) return;
 
+      uiState.activeModal = 'qrCard';
+      const cfg = appData.settings;
       const portalUrl = getPortalUrl(santri.token);
       const waNumber = formatWaNumber(santri.noWa);
       const waText = encodeURIComponent(
-        `Assalamu'alaikum ${santri.namaWali},\n\nBerikut adalah tautan Buku Penghubung Digital JejakSantri untuk memantau perkembangan mengaji ananda *${santri.nama}* (${santri.halaqah}):\n${portalUrl}\n\nMohon disimpan untuk memantau setoran harian dan kehadiran. Terima kasih.\n— ${USTAZ_CONFIG.namaUstaz} (${USTAZ_CONFIG.namaTpq})`
+        `Assalamu'alaikum ${santri.namaWali},\n\nBerikut adalah tautan Buku Penghubung Digital JejakSantri untuk memantau perkembangan mengaji ananda *${santri.nama}* (${santri.halaqah}):\n${portalUrl}\n\nKode Token: ${santri.token}\n\nMohon disimpan untuk memantau setoran harian dan kehadiran. Terima kasih.\n— ${cfg.namaUstaz} (${cfg.namaTpq})`
       );
       const waLink = `https://wa.me/${waNumber}?text=${waText}`;
 
@@ -1459,9 +1662,8 @@
               </button>
             </div>
 
-            <!-- Pratinjau Kartu -->
             <div class="mt-4 bg-[#FAFAFA] border border-slate-200 rounded-2xl p-5 text-center">
-              <p class="text-[11px] font-semibold uppercase tracking-wider text-brand">${escapeHTML(USTAZ_CONFIG.namaTpq)}</p>
+              <p class="text-[11px] font-semibold uppercase tracking-wider text-brand">${escapeHTML(cfg.namaTpq)}</p>
               <h4 class="text-lg font-bold text-slate-900 mt-1">${escapeHTML(santri.nama)}</h4>
               <p class="text-xs text-slate-500">${escapeHTML(santri.halaqah)} • Wali: ${escapeHTML(santri.namaWali)}</p>
 
@@ -1469,13 +1671,17 @@
                 <div id="modal-qr-canvas" class="qr-container w-[176px] h-[176px] flex items-center justify-center"></div>
               </div>
 
-              <div class="bg-white border border-slate-200 rounded-xl px-3 py-2 text-left">
-                <p class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Token Akses Aktif</p>
-                <p class="text-xs font-mono text-slate-700 truncate mt-0.5">${escapeHTML(santri.token)}</p>
+              <div class="bg-white border border-slate-200 rounded-xl px-3 py-2 text-left flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <p class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Kode Token Aktif</p>
+                  <p class="text-xs font-mono font-semibold text-slate-800 truncate mt-0.5">${escapeHTML(santri.token)}</p>
+                </div>
+                <button type="button" id="btn-copy-token" class="px-2.5 py-1 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg shrink-0">
+                  Salin Kode
+                </button>
               </div>
             </div>
 
-            <!-- Tombol Aksi -->
             <div class="mt-4 grid grid-cols-2 gap-2.5">
               <button type="button" id="btn-copy-link" class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition">
                 <i data-lucide="copy" class="w-4 h-4 text-brand"></i>
@@ -1504,7 +1710,6 @@
       `;
       refreshIcons();
 
-      // Render QR
       const qrBox = document.getElementById('modal-qr-canvas');
       if (qrBox && typeof QRCode !== 'undefined') {
         qrBox.innerHTML = '';
@@ -1525,17 +1730,22 @@
       document.getElementById('btn-copy-link').onclick = () => {
         copyToClipboard(portalUrl, 'Tautan Portal Wali berhasil disalin!');
       };
+      document.getElementById('btn-copy-token').onclick = () => {
+        copyToClipboard(santri.token, 'Kode token santri berhasil disalin!');
+      };
       document.getElementById('btn-reset-qr').onclick = () => {
         openConfirmModal({
           title: 'Reset Token QR Santri?',
           description: `Token lama milik ${santri.nama} akan segera dinonaktifkan. Wali santri harus menggunakan kartu QR atau tautan yang baru.`,
           confirmLabel: 'Ya, Buat Token Baru',
           danger: true,
-          onConfirm: () => {
-            const idx = appData.santri.findIndex((item) => item.id === santriId);
-            if (idx !== -1) {
-              appData.santri[idx].token = generateToken(12);
-              saveData(appData);
+          onConfirm: async () => {
+            const newToken = generateToken(12);
+            const ok = await saveSantriToCloud({ id: santriId, token: newToken }, true);
+            if (ok) {
+              // Update lokal agar modal langsung menampilkan token terbaru
+              const idx = appData.santri.findIndex((item) => item.id === santriId);
+              if (idx !== -1) appData.santri[idx].token = newToken;
               showToast('Token QR berhasil diperbarui!');
               openQRCardModal(santriId);
             }
@@ -1545,10 +1755,11 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 7C. SUB-MENU: PRESENSI 1-KLIK
+    // 9C. SUB-MENU: PRESENSI 1-KLIK
     // ---------------------------------------------------------------------------
     function renderUstazPresensi() {
       const container = document.getElementById('ustaz-content');
+      const halaqahList = getHalaqahList();
       const selectedDate = uiState.presensiDate;
       const selectedHalaqah = uiState.presensiHalaqah;
 
@@ -1556,23 +1767,19 @@
         (s) => selectedHalaqah === 'Semua' || s.halaqah === selectedHalaqah
       );
 
-      // Helper ambil status presensi pada tanggal terpilih
       const getStatusOnDate = (santriId) => {
         const found = appData.presensi.find((p) => p.santriId === santriId && p.tanggal === selectedDate);
         return found ? found.status : null;
       };
 
-      // Hitung ringkasan status
-      const summary = { Hadir: 0, Izin: 0, Sakit: 0, Alfa: 0, Belum: 0 };
+      const summary = { Hadir: 0, Izin: 0, Sakit: 0, Alfa: 0 };
       filteredSantri.forEach((s) => {
         const st = getStatusOnDate(s.id);
         if (st && summary[st] !== undefined) summary[st]++;
-        else summary.Belum++;
       });
 
       container.innerHTML = `
         <div class="space-y-5">
-          <!-- Header -->
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 class="text-xl font-bold text-slate-900">Presensi 1-Klik</h2>
@@ -1584,7 +1791,6 @@
             </button>
           </div>
 
-          <!-- Kontrol Tanggal & Halaqah -->
           <div class="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <div class="flex flex-col sm:flex-row gap-3">
               <div>
@@ -1595,12 +1801,11 @@
                 <label class="block text-[11px] font-semibold text-slate-500 uppercase mb-1">Filter Halaqah</label>
                 <select id="presensi-halaqah-select" class="w-full sm:w-auto px-3.5 py-2 text-sm bg-[#FAFAFA] border border-slate-200 rounded-xl focus:outline-none focus:border-brand focus:bg-white">
                   <option value="Semua" ${selectedHalaqah === 'Semua' ? 'selected' : ''}>Semua Halaqah</option>
-                  ${HALAQAH_LIST.map((h) => `<option value="${h}" ${selectedHalaqah === h ? 'selected' : ''}>${h}</option>`).join('')}
+                  ${halaqahList.map((h) => `<option value="${escapeHTML(h)}" ${selectedHalaqah === h ? 'selected' : ''}>${escapeHTML(h)}</option>`).join('')}
                 </select>
               </div>
             </div>
 
-            <!-- Ringkasan Cepat -->
             <div class="flex flex-wrap items-center gap-2 text-xs">
               <span class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-semibold border border-emerald-200">Hadir: ${summary.Hadir}</span>
               <span class="px-2.5 py-1 rounded-lg bg-sky-50 text-sky-700 font-semibold border border-sky-200">Izin: ${summary.Izin}</span>
@@ -1609,10 +1814,9 @@
             </div>
           </div>
 
-          <!-- Daftar Santri untuk Presensi -->
           <div class="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
             ${filteredSantri.length === 0 ? `
-              <div class="p-8 text-center text-sm text-slate-500">Tidak ada santri pada halaqah ini.</div>
+              <div class="p-8 text-center text-sm text-slate-500">Belum ada santri pada pilihan halaqah ini.</div>
             ` : filteredSantri.map((s) => {
               const current = getStatusOnDate(s.id);
               return `
@@ -1648,7 +1852,6 @@
         </div>
       `;
 
-      // Event listener perubahan tanggal & halaqah
       document.getElementById('presensi-date-input').addEventListener('change', (e) => {
         uiState.presensiDate = e.target.value || getLocalDateISO(0);
         renderUstazPresensi();
@@ -1661,70 +1864,44 @@
         refreshIcons();
       });
 
-      // Fungsi simpan satu presensi
-      const setPresensiStatus = (santriId, status) => {
-        const existingIdx = appData.presensi.findIndex(
-          (p) => p.santriId === santriId && p.tanggal === selectedDate
-        );
-        if (existingIdx !== -1) {
-          appData.presensi[existingIdx].status = status;
-        } else {
-          appData.presensi.push({
-            id: generateId('pr'),
-            santriId,
-            tanggal: selectedDate,
-            status,
-          });
-        }
-        saveData(appData);
-      };
-
       document.querySelectorAll('.btn-set-presensi').forEach((btn) => {
-        btn.onclick = () => {
+        btn.onclick = async () => {
           const sId = btn.getAttribute('data-presensi-santri');
           const st = btn.getAttribute('data-presensi-status');
-          setPresensiStatus(sId, st);
-          renderUstazPresensi();
-          refreshIcons();
+          await savePresensiToCloud(sId, selectedDate, st);
         };
       });
 
-      // Tombol Tandai Semua Hadir
-      document.getElementById('btn-mark-all-hadir').onclick = () => {
+      document.getElementById('btn-mark-all-hadir').onclick = async () => {
         if (filteredSantri.length === 0) return;
-        filteredSantri.forEach((s) => setPresensiStatus(s.id, 'Hadir'));
+        const btn = document.getElementById('btn-mark-all-hadir');
+        btn.disabled = true;
+        await Promise.all(filteredSantri.map((s) => savePresensiToCloud(s.id, selectedDate, 'Hadir')));
+        btn.disabled = false;
         showToast(`${filteredSantri.length} santri ditandai Hadir pada ${formatTanggalID(selectedDate)}.`);
-        renderUstazPresensi();
-        refreshIcons();
       };
     }
 
     // ---------------------------------------------------------------------------
-    // 7D. SUB-MENU: CATAT SETORAN & KEGIATAN KELAS
+    // 9D. SUB-MENU: CATAT SETORAN & KEGIATAN KELAS
     // ---------------------------------------------------------------------------
     function renderUstazSetoran() {
       const container = document.getElementById('ustaz-content');
+      const halaqahList = getHalaqahList();
       const isPersonal = uiState.setoranSubTab === 'personal';
       const today = getLocalDateISO(0);
 
-      // Daftar santri sesuai filter halaqah untuk form personal
       const santriOptions = appData.santri.filter(
         (s) => uiState.setoranFilterHalaqah === 'Semua' || s.halaqah === uiState.setoranFilterHalaqah
       );
       const preselectedId = uiState.preselectSantriId || (santriOptions[0] ? santriOptions[0].id : '');
       uiState.preselectSantriId = null;
 
-      // Riwayat terbaru untuk referensi ustaz
-      const recentSetoran = [...appData.setoran]
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-        .slice(0, 8);
-      const recentKegiatan = [...appData.kegiatan]
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-        .slice(0, 8);
+      const recentSetoran = [...appData.setoran].slice(0, 10);
+      const recentKegiatan = [...appData.kegiatan].slice(0, 10);
 
       container.innerHTML = `
         <div class="space-y-6">
-          <!-- Header & Sub-Tab -->
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 class="text-xl font-bold text-slate-900">Catat Setoran & Kegiatan</h2>
@@ -1745,7 +1922,6 @@
           </div>
 
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <!-- Form Input (Kiri) -->
             <div class="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
               ${isPersonal ? `
                 <h3 class="text-base font-bold text-slate-900 mb-4 flex items-center gap-2">
@@ -1758,7 +1934,7 @@
                       <label class="block text-xs font-semibold text-slate-700 mb-1.5">Filter Halaqah</label>
                       <select id="setoran-filter-halaqah" class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl bg-[#FAFAFA] focus:outline-none focus:border-brand focus:bg-white">
                         <option value="Semua" ${uiState.setoranFilterHalaqah === 'Semua' ? 'selected' : ''}>Semua Halaqah</option>
-                        ${HALAQAH_LIST.map((h) => `<option value="${h}" ${uiState.setoranFilterHalaqah === h ? 'selected' : ''}>${h}</option>`).join('')}
+                        ${halaqahList.map((h) => `<option value="${escapeHTML(h)}" ${uiState.setoranFilterHalaqah === h ? 'selected' : ''}>${escapeHTML(h)}</option>`).join('')}
                       </select>
                     </div>
                     <div>
@@ -1770,7 +1946,7 @@
                   <div>
                     <label class="block text-xs font-semibold text-slate-700 mb-1.5">Pilih Santri *</label>
                     <select id="setoran-santri" required class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-brand">
-                      ${santriOptions.length === 0 ? `<option value="">Tidak ada santri</option>` : santriOptions.map((s) => `
+                      ${santriOptions.length === 0 ? `<option value="">Belum ada santri</option>` : santriOptions.map((s) => `
                         <option value="${s.id}" ${s.id === preselectedId ? 'selected' : ''}>${escapeHTML(s.nama)} (${escapeHTML(s.halaqah)})</option>
                       `).join('')}
                     </select>
@@ -1807,7 +1983,7 @@
                     <textarea id="setoran-catatan" rows="3" placeholder="Tuliskan apresiasi atau hal yang perlu dilatih di rumah..." class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-brand resize-none"></textarea>
                   </div>
 
-                  <button type="submit" class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition flex items-center justify-center gap-2">
+                  <button type="submit" id="btn-submit-setoran" class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition flex items-center justify-center gap-2">
                     <i data-lucide="send" class="w-4 h-4"></i>
                     <span>Simpan Catatan Setoran</span>
                   </button>
@@ -1824,7 +2000,7 @@
                     <div>
                       <label class="block text-xs font-semibold text-slate-700 mb-1.5">Pilih Halaqah *</label>
                       <select id="kegiatan-halaqah" required class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-brand">
-                        ${HALAQAH_LIST.map((h) => `<option value="${h}">${h}</option>`).join('')}
+                        ${halaqahList.map((h) => `<option value="${escapeHTML(h)}">${escapeHTML(h)}</option>`).join('')}
                       </select>
                     </div>
                     <div>
@@ -1843,7 +2019,7 @@
                     <textarea id="kegiatan-catatan" rows="4" required placeholder="Jelaskan materi yang dipelajari kelas hari ini agar orang tua dapat mengulasnya di rumah..." class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-brand resize-none"></textarea>
                   </div>
 
-                  <button type="submit" class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition flex items-center justify-center gap-2">
+                  <button type="submit" id="btn-submit-kegiatan" class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition flex items-center justify-center gap-2">
                     <i data-lucide="send" class="w-4 h-4"></i>
                     <span>Kirim ke Seluruh Santri Halaqah</span>
                   </button>
@@ -1851,7 +2027,6 @@
               `}
             </div>
 
-            <!-- Riwayat Terbaru (Kanan) -->
             <div class="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
               <h3 class="text-base font-bold text-slate-900 mb-4">
                 ${isPersonal ? 'Riwayat Setoran Terbaru' : 'Riwayat Kegiatan Kelas Terbaru'}
@@ -1912,7 +2087,6 @@
         </div>
       `;
 
-      // Sub-tab switcher
       document.getElementById('subtab-personal').onclick = () => {
         uiState.setoranSubTab = 'personal';
         renderUstazSetoran();
@@ -1931,7 +2105,7 @@
           refreshIcons();
         });
 
-        document.getElementById('form-setoran-personal').onsubmit = (e) => {
+        document.getElementById('form-setoran-personal').onsubmit = async (e) => {
           e.preventDefault();
           const santriId = document.getElementById('setoran-santri').value;
           const tanggal = document.getElementById('setoran-tanggal').value;
@@ -1946,7 +2120,9 @@
             return;
           }
 
-          appData.setoran.unshift({
+          const btn = document.getElementById('btn-submit-setoran');
+          btn.disabled = true;
+          const ok = await saveSetoranToCloud({
             id: generateId('st'),
             santriId,
             tanggal,
@@ -1957,10 +2133,12 @@
             catatan,
             createdAt: Date.now(),
           });
-          saveData(appData);
-          showToast('Catatan setoran santri berhasil disimpan!');
-          renderUstazSetoran();
-          refreshIcons();
+          btn.disabled = false;
+          if (ok) {
+            showToast('Catatan setoran tersimpan & langsung tampil di Portal Wali!');
+            renderUstazSetoran();
+            refreshIcons();
+          }
         };
 
         document.querySelectorAll('.btn-del-setoran').forEach((btn) => {
@@ -1971,18 +2149,15 @@
               description: 'Catatan setoran ini akan dihapus dari linimasa santri.',
               confirmLabel: 'Hapus',
               danger: true,
-              onConfirm: () => {
-                appData.setoran = appData.setoran.filter((item) => item.id !== id);
-                saveData(appData);
-                showToast('Catatan setoran dihapus.');
-                renderUstazSetoran();
-                refreshIcons();
+              onConfirm: async () => {
+                const ok = await deleteSetoranFromCloud(id);
+                if (ok) showToast('Catatan setoran dihapus.');
               },
             });
           };
         });
       } else {
-        document.getElementById('form-kegiatan-kelas').onsubmit = (e) => {
+        document.getElementById('form-kegiatan-kelas').onsubmit = async (e) => {
           e.preventDefault();
           const halaqah = document.getElementById('kegiatan-halaqah').value;
           const tanggal = document.getElementById('kegiatan-tanggal').value;
@@ -1994,7 +2169,9 @@
             return;
           }
 
-          appData.kegiatan.unshift({
+          const btn = document.getElementById('btn-submit-kegiatan');
+          btn.disabled = true;
+          const ok = await saveKegiatanToCloud({
             id: generateId('kg'),
             halaqah,
             tanggal,
@@ -2002,11 +2179,13 @@
             catatan,
             createdAt: Date.now(),
           });
-          saveData(appData);
-          const countSantri = appData.santri.filter((s) => s.halaqah === halaqah).length;
-          showToast(`Kegiatan kelas terkirim ke linimasa ${countSantri} santri di halaqah ${halaqah}!`);
-          renderUstazSetoran();
-          refreshIcons();
+          btn.disabled = false;
+          if (ok) {
+            const countSantri = appData.santri.filter((s) => s.halaqah === halaqah).length;
+            showToast(`Kegiatan kelas terkirim ke ${countSantri} santri di halaqah ${halaqah}!`);
+            renderUstazSetoran();
+            refreshIcons();
+          }
         };
 
         document.querySelectorAll('.btn-del-kegiatan').forEach((btn) => {
@@ -2017,12 +2196,9 @@
               description: 'Kegiatan ini akan dihapus dari linimasa seluruh santri di halaqah terkait.',
               confirmLabel: 'Hapus',
               danger: true,
-              onConfirm: () => {
-                appData.kegiatan = appData.kegiatan.filter((item) => item.id !== id);
-                saveData(appData);
-                showToast('Kegiatan kelas dihapus.');
-                renderUstazSetoran();
-                refreshIcons();
+              onConfirm: async () => {
+                const ok = await deleteKegiatanFromCloud(id);
+                if (ok) showToast('Kegiatan kelas dihapus.');
               },
             });
           };
@@ -2031,13 +2207,99 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 8. PORTAL WALI SANTRI (#/pantau/:token) — READ-ONLY + PRINT RAPOR PDF
+    // 9E. SUB-MENU: PENGATURAN TPQ & PIN AKSES
+    // ---------------------------------------------------------------------------
+    function renderUstazPengaturan() {
+      const container = document.getElementById('ustaz-content');
+      const cfg = appData.settings;
+      const halaqahText = getHalaqahList().join(', ');
+
+      container.innerHTML = `
+        <div class="max-w-2xl space-y-6">
+          <div>
+            <h2 class="text-xl font-bold text-slate-900">Pengaturan TPQ</h2>
+            <p class="text-sm text-slate-500 mt-0.5">Sesuaikan identitas TPQ, kontak pengajar, daftar halaqah, dan PIN keamanan Panel Ustaz.</p>
+          </div>
+
+          <form id="form-pengaturan-tpq" class="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1.5">Nama TPQ / Lembaga *</label>
+              <input type="text" id="cfg-nama-tpq" required value="${escapeHTML(cfg.namaTpq)}" placeholder="Contoh: TPQ Al-Ikhlas Bandung" class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-brand" />
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1.5">Nama Ustaz / Pembimbing *</label>
+                <input type="text" id="cfg-nama-ustaz" required value="${escapeHTML(cfg.namaUstaz)}" placeholder="Contoh: Ust. Ahmad Fauzan" class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-brand" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1.5">Nomor WhatsApp Ustaz *</label>
+                <input type="tel" id="cfg-wa-ustaz" required value="${escapeHTML(cfg.waUstaz)}" placeholder="Contoh: 081234567890" class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-brand" />
+                <p class="text-[11px] text-slate-400 mt-1">Digunakan pada tombol "Hubungi Ustaz" di Portal Wali.</p>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1.5">Daftar Halaqah / Kelas (pisahkan dengan koma) *</label>
+              <input type="text" id="cfg-halaqah" required value="${escapeHTML(halaqahText)}" placeholder="Iqro 1-3, Iqro 4-6, Tahfidz" class="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-brand" />
+            </div>
+
+            <div class="pt-4 border-t border-slate-100">
+              <label class="block text-xs font-semibold text-slate-700 mb-1.5">PIN Akses Panel Ustaz (minimal 4 karakter) *</label>
+              <input type="text" id="cfg-pin" required minlength="4" value="${escapeHTML(cfg.pinUstaz)}" placeholder="Contoh: 123456" class="w-full sm:w-64 px-3.5 py-2.5 text-sm font-mono border border-slate-200 rounded-xl focus:outline-none focus:border-brand" />
+              <p class="text-[11px] text-slate-500 mt-1">Simpan baik-baik PIN ini. Diperlukan setiap kali membuka Panel Ustaz.</p>
+            </div>
+
+            <div class="pt-2 flex justify-end">
+              <button type="submit" id="btn-save-cfg" class="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition">
+                <i data-lucide="save" class="w-4 h-4"></i>
+                <span>Simpan Pengaturan</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      `;
+
+      document.getElementById('form-pengaturan-tpq').onsubmit = async (e) => {
+        e.preventDefault();
+        const namaTpq = document.getElementById('cfg-nama-tpq').value.trim();
+        const namaUstaz = document.getElementById('cfg-nama-ustaz').value.trim();
+        const waUstaz = formatWaNumber(document.getElementById('cfg-wa-ustaz').value.trim());
+        const pinUstaz = document.getElementById('cfg-pin').value.trim();
+        const rawHalaqah = document.getElementById('cfg-halaqah').value
+          .split(',')
+          .map((h) => h.trim())
+          .filter(Boolean);
+
+        if (!namaTpq || !namaUstaz || !waUstaz || pinUstaz.length < 4 || rawHalaqah.length === 0) {
+          showToast('Mohon lengkapi semua kolom pengaturan dengan benar.', 'error');
+          return;
+        }
+
+        const btn = document.getElementById('btn-save-cfg');
+        btn.disabled = true;
+        const ok = await saveSettingsToCloud({
+          namaTpq,
+          namaUstaz,
+          waUstaz,
+          pinUstaz,
+          halaqahList: [...new Set(rawHalaqah)],
+        });
+        btn.disabled = false;
+        if (ok) {
+          showToast('Pengaturan TPQ berhasil disimpan!');
+        }
+      };
+    }
+
+    // ---------------------------------------------------------------------------
+    // 10. PORTAL WALI SANTRI (#/pantau/:token) — READ-ONLY + CETAK RAPOR PDF
     // ---------------------------------------------------------------------------
     function renderWaliPortal(token) {
       const app = document.getElementById('app');
+      const cfg = appData.settings;
       const santri = appData.santri.find((s) => s.token === token);
 
-      // Jika token tidak valid atau sudah di-reset
       if (!santri) {
         app.innerHTML = `
           <div class="min-h-screen flex flex-col items-center justify-center p-5 bg-[#FAFAFA]">
@@ -2050,10 +2312,10 @@
                 Maaf, kode QR atau tautan pantau ini tidak ditemukan atau sudah diperbarui (di-reset) demi keamanan data santri.
               </p>
               <p class="text-sm text-slate-600 mt-2 leading-relaxed">
-                Silakan hubungi <strong>${escapeHTML(USTAZ_CONFIG.namaUstaz)}</strong> untuk meminta Kartu QR terbaru.
+                Silakan hubungi <strong>${escapeHTML(cfg.namaUstaz)}</strong> untuk meminta Kartu QR terbaru.
               </p>
               <div class="mt-6 flex flex-col gap-2.5">
-                <a href="https://wa.me/${USTAZ_CONFIG.waUstaz}?text=${encodeURIComponent('Assalamu\'alaikum Ustaz, mohon izin meminta tautan/QR JejakSantri terbaru untuk anak kami.')}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition">
+                <a href="https://wa.me/${formatWaNumber(cfg.waUstaz)}?text=${encodeURIComponent("Assalamu'alaikum Ustaz, mohon izin meminta tautan/QR JejakSantri terbaru untuk anak kami.")}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-brand hover:bg-brand-hover rounded-xl transition">
                   <i data-lucide="message-circle" class="w-4 h-4"></i>
                   <span>Minta QR Terbaru via WhatsApp</span>
                 </a>
@@ -2070,19 +2332,18 @@
       const stats = getAttendanceStats(santri.id);
       const lastSetoran = getLatestSetoran(santri.id);
       const fullTimeline = getSantriTimeline(santri);
-      const filterOptions = ['Semua', 'Iqro', 'Al-Qur\'an', 'Hafalan', 'Adab', 'Kegiatan Kelas'];
+      const filterOptions = ['Semua', 'Iqro', "Al-Qur'an", 'Hafalan', 'Adab', 'Kegiatan Kelas'];
       const filteredTimeline = fullTimeline.filter(
         (item) => uiState.waliFilterKategori === 'Semua' || item.kategori === uiState.waliFilterKategori
       );
 
-      const waUstazLink = `https://wa.me/${USTAZ_CONFIG.waUstaz}?text=${encodeURIComponent(
-        `Assalamu'alaikum ${USTAZ_CONFIG.namaUstaz}, saya ${santri.namaWali} (wali dari ${santri.nama} - ${santri.halaqah}). Ingin berkonsultasi mengenai perkembangan mengaji ananda.`
+      const waUstazLink = `https://wa.me/${formatWaNumber(cfg.waUstaz)}?text=${encodeURIComponent(
+        `Assalamu'alaikum ${cfg.namaUstaz}, saya ${santri.namaWali} (wali dari ${santri.nama} - ${santri.halaqah}). Ingin berkonsultasi mengenai perkembangan mengaji ananda.`
       )}`;
 
       app.innerHTML = `
-        <!-- ==================== TAMPILAN LAYAR (NO-PRINT) ==================== -->
+        <!-- TAMPILAN LAYAR (NO-PRINT) -->
         <div class="no-print min-h-screen flex flex-col bg-[#FAFAFA]">
-          <!-- Header Bersih Khusus Orang Tua (Tanpa Menu Admin) -->
           <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
             <div class="max-w-3xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
               <div class="flex items-center gap-2.5">
@@ -2091,7 +2352,7 @@
                 </div>
                 <div>
                   <span class="font-bold text-slate-900 text-sm sm:text-base block leading-tight">JejakSantri</span>
-                  <span class="text-[11px] text-slate-500">Portal Wali Santri • ${escapeHTML(USTAZ_CONFIG.namaTpq)}</span>
+                  <span class="text-[11px] text-slate-500">Portal Wali Santri • ${escapeHTML(cfg.namaTpq)}</span>
                 </div>
               </div>
               <a href="#/" class="text-xs font-medium text-slate-500 hover:text-slate-800 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition">
@@ -2100,9 +2361,7 @@
             </div>
           </header>
 
-          <!-- Konten Portal Wali -->
           <main class="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
-            <!-- Kartu Ringkasan Santri -->
             <section class="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
               <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-4 border-b border-slate-100">
                 <div>
@@ -2120,7 +2379,6 @@
                 </div>
               </div>
 
-              <!-- Bacaan Terakhir -->
               <div class="mt-4 p-4 rounded-xl bg-[#FAFAFA] border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Bacaan / Setoran Terakhir</p>
@@ -2136,7 +2394,6 @@
                 ${lastSetoran ? `<div>${renderStatusBadge(lastSetoran.status)}</div>` : ''}
               </div>
 
-              <!-- Tombol Aksi Utama Portal Wali -->
               <div class="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button type="button" id="btn-print-rapor" class="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition">
                   <i data-lucide="printer" class="w-4 h-4 text-brand"></i>
@@ -2149,16 +2406,12 @@
               </div>
             </section>
 
-            <!-- Linimasa Perkembangan -->
             <section class="space-y-4">
-              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <h2 class="text-base sm:text-lg font-bold text-slate-900">Linimasa Perkembangan</h2>
-                  <p class="text-xs text-slate-500">Gabungan setoran personal ananda dan kegiatan kelas (terbaru di atas).</p>
-                </div>
+              <div>
+                <h2 class="text-base sm:text-lg font-bold text-slate-900">Linimasa Perkembangan</h2>
+                <p class="text-xs text-slate-500">Gabungan setoran personal ananda dan kegiatan kelas (terbaru di atas).</p>
               </div>
 
-              <!-- Filter Kategori -->
               <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
                 ${filterOptions.map((kat) => {
                   const active = uiState.waliFilterKategori === kat;
@@ -2174,7 +2427,6 @@
                 }).join('')}
               </div>
 
-              <!-- Daftar Kartu Linimasa -->
               ${filteredTimeline.length === 0 ? `
                 <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center">
                   <i data-lucide="inbox" class="w-8 h-8 text-slate-300 mx-auto mb-2"></i>
@@ -2218,23 +2470,22 @@
           </main>
 
           <footer class="py-6 text-center text-xs text-slate-400">
-            Dikelola melalui JejakSantri — ${escapeHTML(USTAZ_CONFIG.namaTpq)}
+            Dikelola melalui JejakSantri — ${escapeHTML(cfg.namaTpq)}
           </footer>
         </div>
 
-        <!-- ==================== TAMPILAN KHUSUS CETAK RAPOR PDF (HITAM-PUTIH POLOS) ==================== -->
+        <!-- TAMPILAN KHUSUS CETAK RAPOR PDF (HITAM-PUTIH POLOS) -->
         <div class="print-only hidden bg-white text-black">
           <div style="border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: flex-end;">
             <div>
               <h1 style="font-size: 16pt; font-weight: 700; margin: 0;">RAPOR PERKEMBANGAN SANTRI</h1>
-              <p style="font-size: 10pt; margin: 2px 0 0 0;">${escapeHTML(USTAZ_CONFIG.namaTpq)} — Buku Penghubung Digital JejakSantri</p>
+              <p style="font-size: 10pt; margin: 2px 0 0 0;">${escapeHTML(cfg.namaTpq)} — Buku Penghubung Digital JejakSantri</p>
             </div>
             <div style="text-align: right; font-size: 9pt;">
               <div>Tanggal Cetak: ${formatTanggalID(getLocalDateISO(0))}</div>
             </div>
           </div>
 
-          <!-- Biodata & Ringkasan Presensi -->
           <table class="print-table" style="margin-bottom: 16px;">
             <tbody>
               <tr>
@@ -2258,7 +2509,6 @@
             </tbody>
           </table>
 
-          <!-- Tabel Catatan Perkembangan -->
           <h2 style="font-size: 11.5pt; font-weight: 700; margin: 14px 0 6px 0;">Riwayat Setoran & Kegiatan Kelas</h2>
           <table class="print-table">
             <thead>
@@ -2287,7 +2537,6 @@
             </tbody>
           </table>
 
-          <!-- Kolom Tanda Tangan -->
           <div style="margin-top: 32px; display: flex; justify-content: space-between; font-size: 10pt;">
             <div style="text-align: center; width: 38%;">
               <p>Mengetahui,<br/>Wali Santri</p>
@@ -2295,20 +2544,18 @@
               <p style="font-weight: 700; text-decoration: underline;">${escapeHTML(santri.namaWali)}</p>
             </div>
             <div style="text-align: center; width: 38%;">
-              <p>Ustaz / Pembimbing Halaqah<br/>${escapeHTML(USTAZ_CONFIG.namaTpq)}</p>
+              <p>Ustaz / Pembimbing Halaqah<br/>${escapeHTML(cfg.namaTpq)}</p>
               <div style="height: 54px;"></div>
-              <p style="font-weight: 700; text-decoration: underline;">${escapeHTML(USTAZ_CONFIG.namaUstaz)}</p>
+              <p style="font-weight: 700; text-decoration: underline;">${escapeHTML(cfg.namaUstaz)}</p>
             </div>
           </div>
         </div>
       `;
 
-      // Event listener tombol Cetak PDF
       document.getElementById('btn-print-rapor').onclick = () => {
         window.print();
       };
 
-      // Event listener filter kategori linimasa
       document.querySelectorAll('.btn-wali-filter').forEach((btn) => {
         btn.onclick = () => {
           uiState.waliFilterKategori = btn.getAttribute('data-wali-filter');
@@ -2319,13 +2566,14 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 9. INISIALISASI APLIKASI SAAT HALAMAN DIMUAT
+    // 11. INISIALISASI APLIKASI
     // ---------------------------------------------------------------------------
     window.addEventListener('DOMContentLoaded', () => {
       if (!window.location.hash) {
         window.location.hash = '#/';
       }
-      renderRoute();
+      renderLoadingScreen();
+      initCloud();
     });
   </script>
 </body>
