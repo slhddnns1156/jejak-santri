@@ -1,0 +1,4333 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  BookOpen,
+  LayoutDashboard,
+  Users,
+  CheckSquare,
+  BookMarked,
+  Megaphone,
+  QrCode,
+  Wallet,
+  Settings,
+  Plus,
+  Search,
+  Edit2,
+  Trash2,
+  Copy,
+  Download,
+  Printer,
+  RefreshCw,
+  MessageCircle,
+  ExternalLink,
+  AlertTriangle,
+  Lock,
+  Unlock,
+  Check,
+  X,
+  Calendar,
+  FileText,
+  Sparkles,
+  ChevronRight,
+  UserCheck,
+  ShieldCheck,
+  ArrowRight,
+} from 'lucide-react';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+} from 'recharts';
+
+/* ============================================================================
+   1. KONSTANTA & UTILITAS TANGGAL / FORMAT
+   ============================================================================ */
+const BULAN_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+const BULAN_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Ags',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
+const KATEGORI_SETORAN = [
+  'Iqro',
+  "Al-Qur'an",
+  'Hafalan/Murajaah',
+  'Adab/Sikap',
+];
+
+const STATUS_KELANCARAN = ['Lancar/Lanjut', 'Cukup', 'Ulangi'];
+const STATUS_PRESENSI = ['Hadir', 'Izin', 'Sakit', 'Alfa'];
+
+function toISODate(dateObj = new Date()) {
+  try {
+    const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+    if (Number.isNaN(d.getTime())) return '2026-01-01';
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  } catch {
+    return '2026-01-01';
+  }
+}
+
+function addDays(isoDate, deltaDays) {
+  try {
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const dt = new Date(y, (m || 1) - 1, (d || 1) + deltaDays);
+    return toISODate(dt);
+  } catch {
+    return isoDate;
+  }
+}
+
+function formatTanggalID(isoDate, short = false) {
+  try {
+    if (!isoDate) return '-';
+    const parts = isoDate.split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate;
+    const [y, m, d] = parts;
+    const bulanList = short ? BULAN_SHORT : BULAN_ID;
+    const namaBulan = bulanList[Math.max(0, Math.min(11, m - 1))];
+    return `${d} ${namaBulan} ${y}`;
+  } catch {
+    return isoDate || '-';
+  }
+}
+
+function formatWaNumber(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+  if (digits.startsWith('8')) return `62${digits}`;
+  return digits;
+}
+
+function getPinFromDob(isoDob) {
+  if (!isoDob) return '0101';
+  const parts = isoDob.split('-');
+  if (parts.length === 3) {
+    const dd = String(parts[2] || '01').padStart(2, '0').slice(0, 2);
+    const mm = String(parts[1] || '01').padStart(2, '0').slice(0, 2);
+    return `${dd}${mm}`;
+  }
+  return '0101';
+}
+
+function generateId(prefix = 'id') {
+  const rand = Math.random().toString(36).slice(2, 8);
+  const time = Date.now().toString(36);
+  return `${prefix}_${time}_${rand}`;
+}
+
+function generateQrToken(length = 12) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let result = '';
+  try {
+    if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
+      const arr = new Uint32Array(length);
+      window.crypto.getRandomValues(arr);
+      for (let i = 0; i < length; i += 1) {
+        result += chars[arr[i] % chars.length];
+      }
+      return result;
+    }
+  } catch {
+    // Fallback ke Math.random jika crypto tidak tersedia
+  }
+  for (let i = 0; i < length; i += 1) {
+    result += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return result;
+}
+
+/* ============================================================================
+   2. ENCODER QR CODE MANDIRI (ISO/IEC 18004 Byte Mode + Reed-Solomon ECC-L)
+   ============================================================================ */
+const GF_EXP = new Uint8Array(512);
+const GF_LOG = new Uint8Array(256);
+(() => {
+  let x = 1;
+  for (let i = 0; i < 255; i += 1) {
+    GF_EXP[i] = x;
+    GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i += 1) {
+    GF_EXP[i] = GF_EXP[i - 255];
+  }
+})();
+
+function gfMul(a, b) {
+  if (a === 0 || b === 0) return 0;
+  return GF_EXP[(GF_LOG[a] + GF_LOG[b]) % 255];
+}
+
+function rsGeneratorPoly(ecLen) {
+  let poly = [1];
+  for (let i = 0; i < ecLen; i += 1) {
+    const next = new Array(poly.length + 1).fill(0);
+    const factor = GF_EXP[i];
+    for (let j = 0; j < poly.length; j += 1) {
+      next[j] ^= poly[j];
+      next[j + 1] ^= gfMul(poly[j], factor);
+    }
+    poly = next;
+  }
+  return poly;
+}
+
+function rsEncode(dataBytes, ecLen) {
+  const gen = rsGeneratorPoly(ecLen);
+  const rem = new Array(ecLen).fill(0);
+  for (let i = 0; i < dataBytes.length; i += 1) {
+    const factor = dataBytes[i] ^ rem[0];
+    rem.shift();
+    rem.push(0);
+    for (let j = 0; j < ecLen; j += 1) {
+      rem[j] ^= gfMul(gen[j], factor);
+    }
+  }
+  return rem;
+}
+
+const QR_VERSIONS = [
+  { ver: 1, size: 21, dataCw: 19, ecPerBlock: 7, blocks: 1 },
+  { ver: 2, size: 25, dataCw: 34, ecPerBlock: 10, blocks: 1 },
+  { ver: 3, size: 29, dataCw: 55, ecPerBlock: 15, blocks: 1 },
+  { ver: 4, size: 33, dataCw: 80, ecPerBlock: 20, blocks: 1 },
+  { ver: 5, size: 37, dataCw: 108, ecPerBlock: 26, blocks: 1 },
+  { ver: 6, size: 41, dataCw: 136, ecPerBlock: 18, blocks: 2 },
+];
+
+const ALIGNMENT_CENTERS = {
+  2: [6, 18],
+  3: [6, 22],
+  4: [6, 26],
+  5: [6, 30],
+  6: [6, 34],
+};
+
+const FORMAT_INFO_L = [
+  0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976,
+];
+
+function buildQrMatrix(text) {
+  const safeText = String(text || 'https://jejaksantri.app').slice(0, 120);
+  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  const utf8Bytes = encoder
+    ? Array.from(encoder.encode(safeText))
+    : Array.from(safeText).map((ch) => ch.charCodeAt(0) & 0xff);
+
+  let spec = QR_VERSIONS[QR_VERSIONS.length - 1];
+  for (let i = 0; i < QR_VERSIONS.length; i += 1) {
+    const v = QR_VERSIONS[i];
+    const countBits = v.ver <= 9 ? 8 : 16;
+    const maxBytes = Math.floor((v.dataCw * 8 - 4 - countBits) / 8);
+    if (utf8Bytes.length <= maxBytes) {
+      spec = v;
+      break;
+    }
+  }
+
+  const trimmedBytes = utf8Bytes.slice(
+    0,
+    Math.max(1, Math.floor((spec.dataCw * 8 - 12) / 8))
+  );
+
+  const bits = [];
+  const pushBits = (val, len) => {
+    for (let b = len - 1; b >= 0; b -= 1) {
+      bits.push((val >> b) & 1);
+    }
+  };
+
+  pushBits(0b0100, 4);
+  pushBits(trimmedBytes.length, 8);
+  for (let i = 0; i < trimmedBytes.length; i += 1) {
+    pushBits(trimmedBytes[i], 8);
+  }
+  const totalDataBits = spec.dataCw * 8;
+  const termLen = Math.min(4, Math.max(0, totalDataBits - bits.length));
+  pushBits(0, termLen);
+  while (bits.length % 8 !== 0 && bits.length < totalDataBits) {
+    bits.push(0);
+  }
+  const dataCodewords = [];
+  for (let i = 0; i + 7 < bits.length && dataCodewords.length < spec.dataCw; i += 8) {
+    let cw = 0;
+    for (let j = 0; j < 8; j += 1) cw = (cw << 1) | bits[i + j];
+    dataCodewords.push(cw);
+  }
+  const padBytes = [0xec, 0x11];
+  let padIdx = 0;
+  while (dataCodewords.length < spec.dataCw) {
+    dataCodewords.push(padBytes[padIdx % 2]);
+    padIdx += 1;
+  }
+
+  const blockSize = Math.floor(spec.dataCw / spec.blocks);
+  const dataBlocks = [];
+  const ecBlocks = [];
+  let offset = 0;
+  for (let b = 0; b < spec.blocks; b += 1) {
+    const slice = dataCodewords.slice(offset, offset + blockSize);
+    offset += blockSize;
+    dataBlocks.push(slice);
+    ecBlocks.push(rsEncode(slice, spec.ecPerBlock));
+  }
+
+  const finalCodewords = [];
+  for (let i = 0; i < blockSize; i += 1) {
+    for (let b = 0; b < spec.blocks; b += 1) {
+      if (i < dataBlocks[b].length) finalCodewords.push(dataBlocks[b][i]);
+    }
+  }
+  for (let i = 0; i < spec.ecPerBlock; i += 1) {
+    for (let b = 0; b < spec.blocks; b += 1) {
+      finalCodewords.push(ecBlocks[b][i]);
+    }
+  }
+
+  const finalBits = [];
+  for (let i = 0; i < finalCodewords.length; i += 1) {
+    for (let b = 7; b >= 0; b -= 1) {
+      finalBits.push((finalCodewords[i] >> b) & 1);
+    }
+  }
+
+  const size = spec.size;
+  const grid = Array.from({ length: size }, () => new Array(size).fill(0));
+  const reserved = Array.from({ length: size }, () => new Array(size).fill(false));
+
+  const setModule = (r, c, val, isReserved = true) => {
+    if (r >= 0 && r < size && c >= 0 && c < size) {
+      grid[r][c] = val ? 1 : 0;
+      if (isReserved) reserved[r][c] = true;
+    }
+  };
+
+  const drawFinder = (topR, leftC) => {
+    for (let r = -1; r <= 7; r += 1) {
+      for (let c = -1; c <= 7; c += 1) {
+        const rr = topR + r;
+        const cc = leftC + c;
+        if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
+        const inBox = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+        const border = r === 0 || r === 6 || c === 0 || c === 6;
+        const center = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+        setModule(rr, cc, inBox && (border || center), true);
+      }
+    }
+  };
+
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+
+  if (spec.ver >= 2 && ALIGNMENT_CENTERS[spec.ver]) {
+    const centers = ALIGNMENT_CENTERS[spec.ver];
+    for (let i = 0; i < centers.length; i += 1) {
+      for (let j = 0; j < centers.length; j += 1) {
+        const cr = centers[i];
+        const cc = centers[j];
+        if (reserved[cr][cc]) continue;
+        for (let r = -2; r <= 2; r += 1) {
+          for (let c = -2; c <= 2; c += 1) {
+            const isDark = Math.abs(r) === 2 || Math.abs(c) === 2 || (r === 0 && c === 0);
+            setModule(cr + r, cc + c, isDark, true);
+          }
+        }
+      }
+    }
+  }
+
+  for (let i = 8; i < size - 8; i += 1) {
+    const bit = i % 2 === 0 ? 1 : 0;
+    if (!reserved[6][i]) setModule(6, i, bit, true);
+    if (!reserved[i][6]) setModule(i, 6, bit, true);
+  }
+
+  setModule(size - 8, 8, 1, true);
+
+  for (let i = 0; i < 9; i += 1) {
+    reserved[8][i] = true;
+    reserved[i][8] = true;
+  }
+  for (let i = 0; i < 8; i += 1) {
+    reserved[8][size - 1 - i] = true;
+    reserved[size - 1 - i][8] = true;
+  }
+
+  let bitIdx = 0;
+  let upward = true;
+  for (let rightCol = size - 1; rightCol >= 1; rightCol -= 2) {
+    if (rightCol === 6) rightCol -= 1;
+    const rows = upward
+      ? Array.from({ length: size }, (_, idx) => size - 1 - idx)
+      : Array.from({ length: size }, (_, idx) => idx);
+
+    for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
+      const r = rows[rIdx];
+      for (let offsetC = 0; offsetC <= 1; offsetC += 1) {
+        const c = rightCol - offsetC;
+        if (c < 0 || c >= size || reserved[r][c]) continue;
+        let bit = bitIdx < finalBits.length ? finalBits[bitIdx] : 0;
+        bitIdx += 1;
+        if ((r + c) % 2 === 0) bit ^= 1;
+        grid[r][c] = bit;
+      }
+    }
+    upward = !upward;
+  }
+
+  const fmt = FORMAT_INFO_L[0];
+  const fmtBits = [];
+  for (let i = 14; i >= 0; i -= 1) {
+    fmtBits.push((fmt >> i) & 1);
+  }
+  const topLeftCoords = [
+    [0, 8],
+    [1, 8],
+    [2, 8],
+    [3, 8],
+    [4, 8],
+    [5, 8],
+    [7, 8],
+    [8, 8],
+    [8, 7],
+    [8, 5],
+    [8, 4],
+    [8, 3],
+    [8, 2],
+    [8, 1],
+    [8, 0],
+  ];
+  for (let i = 0; i < 15; i += 1) {
+    const [r, c] = topLeftCoords[i];
+    grid[r][c] = fmtBits[i];
+  }
+  for (let i = 0; i < 8; i += 1) {
+    grid[8][size - 1 - i] = fmtBits[i];
+  }
+  for (let i = 8; i < 15; i += 1) {
+    grid[size - 15 + i][8] = fmtBits[i];
+  }
+
+  return { size, grid };
+}
+
+function QrCodeSvg({ value, size = 160, className = '' }) {
+  const qr = useMemo(() => buildQrMatrix(value), [value]);
+  const quietZone = 2;
+  const totalModules = qr.size + quietZone * 2;
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={`0 0 ${totalModules} ${totalModules}`}
+      shapeRendering="crispEdges"
+      className={className}
+      role="img"
+      aria-label={`QR Code: ${value}`}
+    >
+      <rect x="0" y="0" width={totalModules} height={totalModules} fill="#FFFFFF" />
+      {qr.grid.map((row, rIdx) =>
+        row.map((cell, cIdx) =>
+          cell ? (
+            <rect
+              key={`${rIdx}-${cIdx}`}
+              x={cIdx + quietZone}
+              y={rIdx + quietZone}
+              width="1"
+              height="1"
+              fill="#0F172A"
+            />
+          ) : null
+        )
+      )}
+    </svg>
+  );
+}
+
+/* ============================================================================
+   3. URL PORTAL & EKSPOR KARTU SANTRI PNG (CANVAS API)
+   ============================================================================ */
+function getPortalUrl(token) {
+  try {
+    const origin =
+      window.location.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : '';
+    const pathname =
+      window.location.pathname && window.location.pathname !== 'null'
+        ? window.location.pathname
+        : '/';
+    return `${origin}${pathname}?pantau=${encodeURIComponent(token)}`;
+  } catch {
+    return `?pantau=${encodeURIComponent(token)}`;
+  }
+}
+
+function extractTokenFromInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const fromQuery = parsed.searchParams.get('pantau');
+    if (fromQuery) return fromQuery.trim();
+    const hashMatch = parsed.hash.match(/\/pantau\/([^/?#]+)/);
+    if (hashMatch?.[1]) return decodeURIComponent(hashMatch[1]).trim();
+    const pathMatch = parsed.pathname.match(/\/pantau\/([^/?#]+)/);
+    if (pathMatch?.[1]) return decodeURIComponent(pathMatch[1]).trim();
+  } catch {
+    const queryMatch = trimmed.match(/[?&]pantau=([^&#]+)/);
+    if (queryMatch?.[1]) return decodeURIComponent(queryMatch[1]).trim();
+    const hashMatch = trimmed.match(/\/pantau\/([^/?#]+)/);
+    if (hashMatch?.[1]) return decodeURIComponent(hashMatch[1]).trim();
+  }
+  return trimmed;
+}
+
+function renderQrToCanvas(text, pixelSize) {
+  const qr = buildQrMatrix(text);
+  const quiet = 2;
+  const total = qr.size + quiet * 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = pixelSize;
+  canvas.height = pixelSize;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+  const modPx = pixelSize / total;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, pixelSize, pixelSize);
+  ctx.fillStyle = '#0F172A';
+  for (let r = 0; r < qr.size; r += 1) {
+    for (let c = 0; c < qr.size; c += 1) {
+      if (qr.grid[r][c]) {
+        ctx.fillRect(
+          Math.floor((c + quiet) * modPx),
+          Math.floor((r + quiet) * modPx),
+          Math.ceil(modPx),
+          Math.ceil(modPx)
+        );
+      }
+    }
+  }
+  return canvas;
+}
+
+function downloadSantriCardPNG({ santri, halaqahName, institutionName, portalUrl }) {
+  try {
+    const scale = 2;
+    const w = 420;
+    const h = 540;
+    const canvas = document.createElement('canvas');
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+
+    ctx.scale(scale, scale);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.fillStyle = '#047857';
+    ctx.fillRect(0, 0, w, 12);
+
+    ctx.strokeStyle = '#E5E7EB';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, w - 2, h - 2);
+
+    ctx.fillStyle = '#047857';
+    ctx.font = '700 13px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText((institutionName || 'JEJAKSANTRI').toUpperCase(), w / 2, 48);
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = '500 11px Inter, system-ui, sans-serif';
+    ctx.fillText('KARTU AKSES WALI SANTRI', w / 2, 68);
+
+    ctx.strokeStyle = '#E5E7EB';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(36, 86);
+    ctx.lineTo(w - 36, 86);
+    ctx.stroke();
+
+    ctx.fillStyle = '#0F172A';
+    ctx.font = '700 22px Inter, system-ui, sans-serif';
+    ctx.fillText(santri.namaLengkap || 'Santri', w / 2, 122);
+
+    ctx.fillStyle = '#047857';
+    ctx.font = '600 13px Inter, system-ui, sans-serif';
+    ctx.fillText(`Halaqah: ${halaqahName || 'Belum Diatur'}`, w / 2, 148);
+
+    const qrSize = 210;
+    const qrCanvas = renderQrToCanvas(portalUrl, qrSize * 2);
+    const qrX = Math.floor((w - qrSize) / 2);
+    const qrY = 172;
+    ctx.strokeStyle = '#E5E7EB';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(qrX - 10, qrY - 10, qrSize + 20, qrSize + 20);
+    ctx.drawImage(qrCanvas, qrX, qrY, qrSize, qrSize);
+
+    ctx.fillStyle = '#334155';
+    ctx.font = '600 13px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillText(`KODE: ${santri.qrToken}`, w / 2, 428);
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = '400 11px Inter, system-ui, sans-serif';
+    ctx.fillText('Pindai QR Code menggunakan kamera HP untuk memantau', w / 2, 462);
+    ctx.fillText('perkembangan mengaji, kehadiran, dan catatan ustaz.', w / 2, 478);
+
+    const dataUrl = canvas.toDataURL('image/png');
+    const link = document.createElement('a');
+    const safeName = String(santri.namaLengkap || 'Santri').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    link.download = `Kartu-Santri-${safeName}-${santri.qrToken}.png`;
+    link.href = dataUrl;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    return true;
+  } catch (err) {
+    console.error('Gagal mengunduh PNG kartu santri:', err);
+    return false;
+  }
+}
+
+/* ============================================================================
+   4. PENYIMPANAN AMAN & DATA SERVICE (localStorage + FALLBACK MEMORI)
+   ============================================================================ */
+const STORAGE_KEY = 'jejaksantri_db_v2';
+let memoryFallbackDb = null;
+
+function createEmptyDatabase() {
+  const year = new Date().getFullYear();
+  return {
+    settings: {
+      institutionName: '',
+      ustazName: '',
+      ustazWa: '',
+      requirePin: false,
+      showSyahriah: true,
+      academicYear: `${year}/${year + 1}`,
+    },
+    halaqah: [],
+    santri: [],
+    presensi: [],
+    setoran: [],
+    kegiatan: [],
+    syahriah: {},
+  };
+}
+
+function normalizeDatabase(rawObj) {
+  const base = createEmptyDatabase();
+  if (!rawObj || typeof rawObj !== 'object') return base;
+  return {
+    settings: {
+      ...base.settings,
+      ...(rawObj.settings && typeof rawObj.settings === 'object' ? rawObj.settings : {}),
+    },
+    halaqah: Array.isArray(rawObj.halaqah) ? rawObj.halaqah : [],
+    santri: Array.isArray(rawObj.santri) ? rawObj.santri : [],
+    presensi: Array.isArray(rawObj.presensi) ? rawObj.presensi : [],
+    setoran: Array.isArray(rawObj.setoran) ? rawObj.setoran : [],
+    kegiatan: Array.isArray(rawObj.kegiatan) ? rawObj.kegiatan : [],
+    syahriah:
+      rawObj.syahriah && typeof rawObj.syahriah === 'object' && !Array.isArray(rawObj.syahriah)
+        ? rawObj.syahriah
+        : {},
+  };
+}
+
+function safeStorageGet() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    return window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(jsonStr) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(STORAGE_KEY, jsonStr);
+      return true;
+    }
+  } catch {
+    // Gunakan fallback memori jika localStorage diblokir
+  }
+  return false;
+}
+
+const dataService = {
+  getDB() {
+    try {
+      const raw = safeStorageGet();
+      if (raw) {
+        const parsed = normalizeDatabase(JSON.parse(raw));
+        memoryFallbackDb = parsed;
+        return parsed;
+      }
+    } catch {
+      // Gunakan fallback jika JSON rusak
+    }
+    if (memoryFallbackDb) return normalizeDatabase(memoryFallbackDb);
+    const fresh = createEmptyDatabase();
+    memoryFallbackDb = fresh;
+    safeStorageSet(JSON.stringify(fresh));
+    return fresh;
+  },
+
+  saveDB(db) {
+    const normalized = normalizeDatabase(db);
+    memoryFallbackDb = normalized;
+    safeStorageSet(JSON.stringify(normalized));
+    return normalized;
+  },
+
+  clearAllData() {
+    const empty = createEmptyDatabase();
+    return this.saveDB(empty);
+  },
+
+  updateSettings(db, patch) {
+    return this.saveDB({
+      ...db,
+      settings: { ...db.settings, ...patch },
+    });
+  },
+
+  saveHalaqah(db, payload) {
+    const isEdit = Boolean(payload.id);
+    const nextHalaqah = isEdit
+      ? db.halaqah.map((h) =>
+          h.id === payload.id
+            ? {
+                ...h,
+                name: String(payload.name || '').trim(),
+                level: String(payload.level || '').trim(),
+                schedule: String(payload.schedule || '').trim(),
+                ustaz: String(payload.ustaz || '').trim(),
+              }
+            : h
+        )
+      : [
+          ...db.halaqah,
+          {
+            id: generateId('hlq'),
+            name: String(payload.name || '').trim(),
+            level: String(payload.level || '').trim(),
+            schedule: String(payload.schedule || '').trim(),
+            ustaz: String(payload.ustaz || '').trim(),
+          },
+        ];
+    return this.saveDB({ ...db, halaqah: nextHalaqah });
+  },
+
+  deleteHalaqah(db, halaqahId) {
+    return this.saveDB({
+      ...db,
+      halaqah: db.halaqah.filter((h) => h.id !== halaqahId),
+      santri: db.santri.map((s) => (s.halaqahId === halaqahId ? { ...s, halaqahId: '' } : s)),
+      kegiatan: db.kegiatan.filter((k) => k.halaqahId !== halaqahId),
+    });
+  },
+
+  saveSantri(db, payload) {
+    const isEdit = Boolean(payload.id);
+    if (isEdit) {
+      const nextSantri = db.santri.map((s) =>
+        s.id === payload.id
+          ? {
+              ...s,
+              namaLengkap: String(payload.namaLengkap || '').trim(),
+              panggilan: String(payload.panggilan || '').trim(),
+              halaqahId: payload.halaqahId || '',
+              tanggalLahir: payload.tanggalLahir || '',
+              namaWali: String(payload.namaWali || '').trim(),
+              waWali: formatWaNumber(payload.waWali),
+              catatanUmum: String(payload.catatanUmum || '').trim(),
+            }
+          : s
+      );
+      return this.saveDB({ ...db, santri: nextSantri });
+    }
+
+    const newId = generateId('snt');
+    const existingTokens = new Set(db.santri.map((s) => s.qrToken));
+    let qrToken = generateQrToken(12);
+    while (existingTokens.has(qrToken)) {
+      qrToken = generateQrToken(12);
+    }
+
+    const newSantri = {
+      id: newId,
+      qrToken,
+      aktif: true,
+      namaLengkap: String(payload.namaLengkap || '').trim(),
+      panggilan: String(payload.panggilan || '').trim(),
+      halaqahId: payload.halaqahId || '',
+      tanggalLahir: payload.tanggalLahir || '',
+      namaWali: String(payload.namaWali || '').trim(),
+      waWali: formatWaNumber(payload.waWali),
+      catatanUmum: String(payload.catatanUmum || '').trim(),
+    };
+
+    const nextSyahriah = {
+      ...db.syahriah,
+      [newId]: Array.from({ length: 12 }, () => ({ lunas: false, tanggalBayar: '' })),
+    };
+
+    return this.saveDB({
+      ...db,
+      santri: [...db.santri, newSantri],
+      syahriah: nextSyahriah,
+    });
+  },
+
+  deleteSantri(db, santriId) {
+    const nextSyahriah = { ...db.syahriah };
+    delete nextSyahriah[santriId];
+    return this.saveDB({
+      ...db,
+      santri: db.santri.filter((s) => s.id !== santriId),
+      presensi: db.presensi.filter((p) => p.santriId !== santriId),
+      setoran: db.setoran.filter((st) => st.santriId !== santriId),
+      syahriah: nextSyahriah,
+    });
+  },
+
+  resetQrToken(db, santriId) {
+    const existingTokens = new Set(db.santri.map((s) => s.qrToken));
+    let freshToken = generateQrToken(12);
+    while (existingTokens.has(freshToken)) {
+      freshToken = generateQrToken(12);
+    }
+    const nextSantri = db.santri.map((s) =>
+      s.id === santriId ? { ...s, qrToken: freshToken } : s
+    );
+    return this.saveDB({ ...db, santri: nextSantri });
+  },
+
+  setPresensi(db, { tanggal, santriId, halaqahId, status }) {
+    const filtered = db.presensi.filter(
+      (p) => !(p.tanggal === tanggal && p.santriId === santriId)
+    );
+    return this.saveDB({
+      ...db,
+      presensi: [
+        ...filtered,
+        {
+          id: generateId('prs'),
+          tanggal,
+          santriId,
+          halaqahId: halaqahId || '',
+          status,
+        },
+      ],
+    });
+  },
+
+  markAllHadir(db, { tanggal, halaqahId }) {
+    const targetMembers = db.santri.filter(
+      (s) => s.aktif && (halaqahId ? s.halaqahId === halaqahId : true)
+    );
+    if (targetMembers.length === 0) return db;
+    const memberIds = new Set(targetMembers.map((m) => m.id));
+    const remaining = db.presensi.filter(
+      (p) => !(p.tanggal === tanggal && memberIds.has(p.santriId))
+    );
+    const added = targetMembers.map((m) => ({
+      id: generateId('prs'),
+      tanggal,
+      santriId: m.id,
+      halaqahId: m.halaqahId || '',
+      status: 'Hadir',
+    }));
+    return this.saveDB({ ...db, presensi: [...remaining, ...added] });
+  },
+
+  addSetoran(db, payload) {
+    const entry = {
+      id: generateId('str'),
+      santriId: payload.santriId,
+      tanggal: payload.tanggal || toISODate(new Date()),
+      kategori: payload.kategori || 'Iqro',
+      capaian: String(payload.capaian || '').trim(),
+      kelancaran: payload.kelancaran || 'Lancar/Lanjut',
+      catatan: String(payload.catatan || '').trim(),
+    };
+    return this.saveDB({ ...db, setoran: [entry, ...db.setoran] });
+  },
+
+  deleteSetoran(db, id) {
+    return this.saveDB({
+      ...db,
+      setoran: db.setoran.filter((item) => item.id !== id),
+    });
+  },
+
+  addKegiatan(db, payload) {
+    const entry = {
+      id: generateId('kgt'),
+      halaqahId: payload.halaqahId || '',
+      tanggal: payload.tanggal || toISODate(new Date()),
+      judul: String(payload.judul || '').trim(),
+      deskripsi: String(payload.deskripsi || '').trim(),
+    };
+    return this.saveDB({ ...db, kegiatan: [entry, ...db.kegiatan] });
+  },
+
+  deleteKegiatan(db, id) {
+    return this.saveDB({
+      ...db,
+      kegiatan: db.kegiatan.filter((item) => item.id !== id),
+    });
+  },
+
+  toggleSyahriah(db, santriId, monthIdx) {
+    const currentRow = Array.isArray(db.syahriah[santriId])
+      ? [...db.syahriah[santriId]]
+      : Array.from({ length: 12 }, () => ({ lunas: false, tanggalBayar: '' }));
+
+    while (currentRow.length < 12) {
+      currentRow.push({ lunas: false, tanggalBayar: '' });
+    }
+
+    const prevCell = currentRow[monthIdx] || { lunas: false, tanggalBayar: '' };
+    const nextLunas = !prevCell.lunas;
+    currentRow[monthIdx] = {
+      lunas: nextLunas,
+      tanggalBayar: nextLunas ? toISODate(new Date()) : '',
+    };
+
+    return this.saveDB({
+      ...db,
+      syahriah: {
+        ...db.syahriah,
+        [santriId]: currentRow,
+      },
+    });
+  },
+};
+
+/* ============================================================================
+   5. ERROR BOUNDARY AMAN
+   ============================================================================ */
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Terjadi kesalahan tampilan tak terduga.',
+    };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('JejakSantri ErrorBoundary:', error, info);
+  }
+
+  handleRecover = () => {
+    this.setState({ hasError: false, errorMessage: '' });
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-[#FAFAFA] text-slate-900 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-center shadow-sm">
+            <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-3">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <h2 className="text-base font-bold text-slate-900">Terjadi Kendala Tampilan</h2>
+            <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+              {this.state.errorMessage}
+            </p>
+            <div className="mt-5 flex items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={this.handleRecover}
+                className="px-4 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-xs font-semibold"
+              >
+                Muat Ulang Tampilan
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/* ============================================================================
+   6. EKSPOR RAPOR BULANAN PDF (HITAM-PUTIH POLOS + FALLBACK PRINT AMAN)
+   ============================================================================ */
+async function exportMonthlyReportPdf({
+  santri,
+  halaqahName,
+  settings,
+  monthIdx,
+  year,
+  presensiSummary,
+  setoranList,
+  kegiatanList,
+  onOpenPrintFallback,
+}) {
+  try {
+    const jsPdfMod = await import('jspdf');
+    await import('jspdf-autotable');
+    const JsPDF = jsPdfMod.jsPDF || jsPdfMod.default;
+    if (!JsPDF) throw new Error('jsPDF tidak tersedia');
+
+    const doc = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    doc.setTextColor(0, 0, 0);
+    doc.setDrawColor(0, 0, 0);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(14);
+    doc.text(
+      String(settings.institutionName || 'TPQ / MADRASAH').toUpperCase(),
+      105,
+      18,
+      { align: 'center' }
+    );
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.5);
+    doc.text(
+      `LAPORAN PERKEMBANGAN BULANAN SANTRI — ${BULAN_ID[monthIdx].toUpperCase()} ${year}`,
+      105,
+      24.5,
+      { align: 'center' }
+    );
+
+    doc.setLineWidth(0.5);
+    doc.line(15, 28.5, 195, 28.5);
+
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Nama Santri', 15, 36);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`: ${santri.namaLengkap}`, 50, 36);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Halaqah / Tingkat', 15, 42);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`: ${halaqahName}`, 50, 42);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Wali Santri', 115, 36);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`: ${santri.namaWali || '-'}`, 143, 36);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Tahun Ajaran', 115, 42);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`: ${settings.academicYear || `${year}/${year + 1}`}`, 143, 42);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.text('I. REKAP KEHADIRAN BULAN INI', 15, 52);
+
+    const commonBwTableOpts = {
+      theme: 'plain',
+      styles: {
+        textColor: [0, 0, 0],
+        lineColor: [0, 0, 0],
+        lineWidth: 0.2,
+        fontSize: 9,
+        cellPadding: 2.2,
+        fillColor: false,
+      },
+      headStyles: {
+        textColor: [0, 0, 0],
+        fontStyle: 'bold',
+        fillColor: false,
+        lineWidth: 0.3,
+      },
+      alternateRowStyles: {
+        fillColor: false,
+      },
+      margin: { left: 15, right: 15 },
+    };
+
+    doc.autoTable({
+      ...commonBwTableOpts,
+      startY: 55,
+      head: [['Persentase Hadir', 'Hadir', 'Izin', 'Sakit', 'Alfa', 'Total Pertemuan']],
+      body: [
+        [
+          `${presensiSummary.percent}%`,
+          String(presensiSummary.hadir),
+          String(presensiSummary.izin),
+          String(presensiSummary.sakit),
+          String(presensiSummary.alfa),
+          String(presensiSummary.total),
+        ],
+      ],
+    });
+
+    const afterPresensiY = (doc.lastAutoTable?.finalY || 72) + 8;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.text('II. RIWAYAT SETORAN & CATATAN USTAZ', 15, afterPresensiY);
+
+    const setoranRows =
+      setoranList.length > 0
+        ? setoranList.map((item) => [
+            formatTanggalID(item.tanggal, true),
+            item.kategori,
+            item.capaian,
+            item.kelancaran,
+            item.catatan || '-',
+          ])
+        : [['-', '-', 'Belum ada catatan setoran pada bulan ini', '-', '-']];
+
+    doc.autoTable({
+      ...commonBwTableOpts,
+      startY: afterPresensiY + 3,
+      head: [['Tanggal', 'Kategori', 'Capaian', 'Status', 'Catatan Ustaz']],
+      body: setoranRows,
+      columnStyles: {
+        0: { cellWidth: 24 },
+        1: { cellWidth: 28 },
+        2: { cellWidth: 44 },
+        3: { cellWidth: 26 },
+        4: { cellWidth: 58 },
+      },
+    });
+
+    const afterSetoranY = (doc.lastAutoTable?.finalY || 110) + 8;
+    if (kegiatanList.length > 0 && afterSetoranY < 235) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.text('III. KEGIATAN HALAQAH BULAN INI', 15, afterSetoranY);
+
+      doc.autoTable({
+        ...commonBwTableOpts,
+        startY: afterSetoranY + 3,
+        head: [['Tanggal', 'Kegiatan', 'Keterangan']],
+        body: kegiatanList.map((k) => [
+          formatTanggalID(k.tanggal, true),
+          k.judul,
+          k.deskripsi || '-',
+        ]),
+        columnStyles: {
+          0: { cellWidth: 25 },
+          1: { cellWidth: 55 },
+          2: { cellWidth: 100 },
+        },
+      });
+    }
+
+    const finalY = Math.min((doc.lastAutoTable?.finalY || 140) + 14, 258);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.text(
+      `Dicetak: ${formatTanggalID(toISODate(new Date()))}`,
+      15,
+      finalY + 18
+    );
+    doc.text('Pengajar / Pembimbing Halaqah,', 140, finalY);
+    doc.setFont('helvetica', 'bold');
+    doc.text(settings.ustazName || 'Pengajar Pembimbing', 140, finalY + 18);
+    doc.setLineWidth(0.25);
+    doc.line(138, finalY + 19.5, 192, finalY + 19.5);
+
+    const safeName = String(santri.namaLengkap || 'Santri').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    doc.save(`Rapor-${safeName}-${BULAN_ID[monthIdx]}-${year}.pdf`);
+    return true;
+  } catch (err) {
+    console.warn('Fallback cetak hitam-putih diaktifkan:', err);
+    if (typeof onOpenPrintFallback === 'function') {
+      onOpenPrintFallback();
+    }
+    return false;
+  }
+}
+
+/* ============================================================================
+   7. KOMPONEN UI PENDUKUNG
+   ============================================================================ */
+function StatusBadge({ status }) {
+  const styles = {
+    'Lancar/Lanjut': 'bg-emerald-50 text-[#047857] border-emerald-200',
+    Lancar: 'bg-emerald-50 text-[#047857] border-emerald-200',
+    Hadir: 'bg-emerald-50 text-[#047857] border-emerald-200',
+    Cukup: 'bg-amber-50 text-amber-800 border-amber-200',
+    Izin: 'bg-amber-50 text-amber-800 border-amber-200',
+    Sakit: 'bg-sky-50 text-sky-800 border-sky-200',
+    Ulangi: 'bg-rose-50 text-rose-700 border-rose-200',
+    Alfa: 'bg-rose-50 text-rose-700 border-rose-200',
+  };
+  const cls = styles[status] || 'bg-slate-100 text-slate-700 border-slate-200';
+  return (
+    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${cls}`}>
+      {status}
+    </span>
+  );
+}
+
+function ConfirmDialog({
+  open,
+  title,
+  description,
+  confirmLabel = 'Konfirmasi',
+  cancelLabel = 'Batal',
+  danger = false,
+  onConfirm,
+  onCancel,
+}) {
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4">
+      <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-xl">
+        <div className="flex items-start gap-3.5">
+          <div
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              danger ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-[#047857]'
+            }`}
+          >
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="flex-1">
+            <h3 className="text-base font-semibold text-slate-900">{title}</h3>
+            <p className="text-sm text-slate-600 mt-1 leading-relaxed">{description}</p>
+          </div>
+        </div>
+        <div className="mt-6 flex items-center justify-end gap-2.5">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-4 py-2.5 rounded-xl text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 transition-colors"
+          >
+            {cancelLabel}
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            className={`px-4 py-2.5 rounded-xl text-sm font-semibold text-white transition-colors ${
+              danger ? 'bg-rose-600 hover:bg-rose-700' : 'bg-[#047857] hover:bg-[#065F46]'
+            }`}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EmptyState({ icon: Icon, title, description, action }) {
+  const IconComp = Icon || BookOpen;
+  return (
+    <div className="flex flex-col items-center justify-center text-center py-12 px-6 bg-white border border-slate-200 rounded-2xl">
+      <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3">
+        <IconComp className="w-6 h-6" />
+      </div>
+      <h4 className="text-sm font-semibold text-slate-900">{title}</h4>
+      <p className="text-sm text-slate-500 mt-1 max-w-sm">{description}</p>
+      {action && <div className="mt-4">{action}</div>}
+    </div>
+  );
+}
+
+function ToastContainer({ toasts, onDismiss }) {
+  if (!toasts || toasts.length === 0) return null;
+  return (
+    <div className="fixed bottom-20 lg:bottom-6 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className="pointer-events-auto flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-900 text-white text-sm shadow-lg border border-slate-800"
+        >
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                t.type === 'error' ? 'bg-rose-400' : t.type === 'info' ? 'bg-sky-400' : 'bg-emerald-400'
+              }`}
+            />
+            <span className="leading-snug">{t.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onDismiss(t.id)}
+            className="text-slate-400 hover:text-white p-0.5"
+            aria-label="Tutup notifikasi"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ============================================================================
+   8. HALAMAN DEPAN (/)
+   ============================================================================ */
+function LandingPage({ db, navigate, onCopy, showToast }) {
+  const [tokenInput, setTokenInput] = useState('');
+  const firstSantri = db.santri[0] || null;
+  const firstHalaqah = firstSantri
+    ? db.halaqah.find((h) => h.id === firstSantri.halaqahId)?.name || 'Belum Diatur'
+    : '';
+  const previewUrl = firstSantri ? getPortalUrl(firstSantri.qrToken) : '';
+
+  const handleOpenByToken = (e) => {
+    e.preventDefault();
+    const extracted = extractTokenFromInput(tokenInput);
+    if (!extracted) {
+      showToast('Masukkan token 12 karakter atau URL /pantau/:token.', 'error');
+      return;
+    }
+    navigate(`/pantau/${extracted}`);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#FAFAFA] text-slate-900 flex flex-col">
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#047857] text-white flex items-center justify-center">
+              <BookOpen className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="font-bold text-slate-900 tracking-tight text-base block leading-none">
+                JejakSantri
+              </span>
+              <span className="text-[11px] text-slate-500 font-medium">
+                {db.settings.institutionName || 'Buku Penghubung TPQ & Madrasah'}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/ustaz/dashboard')}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#047857] hover:bg-[#065F46] rounded-xl transition-colors"
+          >
+            Buka Panel Ustaz
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1">
+        <section className="max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-16">
+          <div className="grid lg:grid-cols-12 gap-10 items-center">
+            <div className="lg:col-span-7">
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-[#047857] text-xs font-semibold mb-5">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Buku Penghubung Digital Berbasis QR Code
+              </div>
+              <h1 className="text-3xl sm:text-4xl lg:text-[42px] font-bold text-slate-900 tracking-tight leading-[1.18]">
+                Catat Progres Mengaji Santri & Bagikan Akses Pantau via QR Code.
+              </h1>
+              <p className="text-slate-600 text-base sm:text-lg mt-4 leading-relaxed max-w-xl">
+                Dirancang untuk TPQ, Rumah Tahfidz, dan Madrasah. Pengajar mencatat kehadiran, setoran, murajaah, serta kegiatan kelas, dan wali santri cukup memindai QR Code tanpa perlu membuat akun.
+              </p>
+
+              <div className="flex flex-col sm:flex-row gap-3 mt-7">
+                <button
+                  type="button"
+                  onClick={() => navigate('/ustaz/dashboard')}
+                  className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white font-semibold text-sm sm:text-base transition-colors"
+                >
+                  <LayoutDashboard className="w-4 h-4" />
+                  Buka Panel Ustaz
+                </button>
+              </div>
+
+              <form
+                onSubmit={handleOpenByToken}
+                className="mt-6 p-4 rounded-2xl bg-white border border-slate-200 max-w-xl"
+              >
+                <label
+                  htmlFor="landing-token-input"
+                  className="block text-xs font-semibold text-slate-700 mb-2"
+                >
+                  Akses Portal Wali Santri (Token 12 Karakter atau URL /pantau/:token)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="landing-token-input"
+                    type="text"
+                    value={tokenInput}
+                    onChange={(e) => setTokenInput(e.target.value)}
+                    placeholder="Contoh: A1B2C3D4E5F6 atau https://.../pantau/..."
+                    className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-[#047857]"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold shrink-0"
+                  >
+                    <QrCode className="w-4 h-4" />
+                    Buka Portal
+                  </button>
+                </div>
+              </form>
+
+              <div className="grid sm:grid-cols-3 gap-4 mt-10 pt-8 border-t border-slate-200">
+                {[
+                  {
+                    step: '01',
+                    title: 'Ustaz Catat',
+                    desc: 'Input presensi 1-klik, setoran Iqro/Al-Qur’an, murajaah, adab, dan kegiatan kelas.',
+                  },
+                  {
+                    step: '02',
+                    title: 'Bagikan QR',
+                    desc: 'Unduh kartu PNG atau cetak massal A4 dengan token QR unik 12 karakter.',
+                  },
+                  {
+                    step: '03',
+                    title: 'Wali Pantau',
+                    desc: 'Wali membuka portal dari ponsel untuk memantau progres, grafik, dan rapor PDF.',
+                  },
+                ].map((item) => (
+                  <div key={item.step} className="space-y-1.5">
+                    <span className="text-xs font-bold text-[#047857] tracking-wider">
+                      LANGKAH {item.step}
+                    </span>
+                    <h3 className="text-sm font-semibold text-slate-900">{item.title}</h3>
+                    <p className="text-xs text-slate-500 leading-relaxed">{item.desc}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 flex justify-center">
+              {firstSantri ? (
+                <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+                  <div className="h-2 bg-[#047857]" />
+                  <div className="p-6 text-center">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-4">
+                      <span>{db.settings.institutionName || 'Lembaga TPQ/Madrasah'}</span>
+                      <span className="text-[#047857]">Kartu Aktif</span>
+                    </div>
+                    <h2 className="text-lg font-bold text-slate-900">{firstSantri.namaLengkap}</h2>
+                    <div className="inline-flex items-center px-3 py-1 rounded-full bg-emerald-50 text-[#047857] text-xs font-semibold mt-1.5">
+                      Halaqah {firstHalaqah}
+                    </div>
+                    <div className="my-5 inline-flex p-3 bg-white border border-slate-200 rounded-2xl">
+                      <QrCodeSvg value={previewUrl} size={176} />
+                    </div>
+                    <p className="text-xs font-mono text-slate-600 mb-3">
+                      Token: {firstSantri.qrToken}
+                    </p>
+                    <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/pantau/${firstSantri.qrToken}`)}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Buka Portal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onCopy(previewUrl, 'Tautan portal wali santri disalin.')}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-semibold"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Salin
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+                  <div className="h-2 bg-[#047857]" />
+                  <div className="p-6 text-center">
+                    <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-3">
+                      {db.settings.institutionName || 'Kartu Santri Digital'}
+                    </div>
+                    <div className="inline-flex p-3 bg-white border border-slate-200 rounded-2xl mb-3">
+                      <QrCodeSvg value={getPortalUrl('CONTOH12TOKEN')} size={148} />
+                    </div>
+                    <h2 className="text-base font-bold text-slate-900">Pratinjau Format Kartu QR</h2>
+                    <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                      Daftarkan halaqah dan santri di Panel Ustaz untuk menerbitkan token QR 12 karakter unik bagi setiap santri.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/ustaz/santri')}
+                      className="mt-5 w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-xs font-semibold"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Tambah Halaqah & Santri
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+/* ============================================================================
+   9. MODUL-MODUL PANEL USTAZ
+   ============================================================================ */
+function UstazDashboard({ db, onNavigateTab }) {
+  const today = toISODate(new Date());
+  const activeSantri = db.santri.filter((s) => s.aktif !== false);
+  const todaySetoran = db.setoran.filter((st) => st.tanggal === today);
+  const uniqueSetorToday = new Set(todaySetoran.map((st) => st.santriId)).size;
+
+  const todayPresensi = db.presensi.filter((p) => p.tanggal === today);
+  const hadirToday = todayPresensi.filter((p) => p.status === 'Hadir').length;
+
+  const fourteenDaysAgo = addDays(today, -14);
+  const perluPerhatian = useMemo(() => {
+    return activeSantri
+      .map((s) => {
+        const recent = db.presensi.filter(
+          (p) =>
+            p.santriId === s.id &&
+            p.tanggal >= fourteenDaysAgo &&
+            p.tanggal <= today &&
+            p.status !== 'Hadir'
+        );
+        const alfa = recent.filter((r) => r.status === 'Alfa').length;
+        const izin = recent.filter((r) => r.status === 'Izin').length;
+        const sakit = recent.filter((r) => r.status === 'Sakit').length;
+        return { santri: s, totalAbsen: recent.length, alfa, izin, sakit };
+      })
+      .filter((item) => item.totalAbsen >= 3)
+      .sort((a, b) => b.totalAbsen - a.totalAbsen);
+  }, [activeSantri, db.presensi, fourteenDaysAgo, today]);
+
+  const halaqahMap = useMemo(() => {
+    const m = {};
+    db.halaqah.forEach((h) => {
+      m[h.id] = h.name;
+    });
+    return m;
+  }, [db.halaqah]);
+
+  const isEmpty = db.halaqah.length === 0 && db.santri.length === 0;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
+            Assalamu’alaikum{db.settings.ustazName ? `, ${db.settings.ustazName}` : ''}
+          </h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            {db.settings.institutionName || 'Lembaga TPQ / Madrasah'} · {formatTanggalID(today)}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigateTab('presensi')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-xs sm:text-sm font-medium"
+          >
+            <CheckSquare className="w-4 h-4 text-[#047857]" />
+            Presensi
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('setoran')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-xs sm:text-sm font-medium"
+          >
+            <Plus className="w-4 h-4" />
+            Setoran
+          </button>
+        </div>
+      </div>
+
+      {isEmpty && (
+        <div className="bg-white border border-emerald-200 rounded-2xl p-5">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#047857] flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Panduan Awal Penggunaan Lembaga</h2>
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                Lengkapi identitas lembaga di menu <strong>Pengaturan</strong>, lalu buat <strong>Halaqah</strong> dan daftarkan <strong>Santri</strong> di menu <strong>Santri & Halaqah</strong> untuk menghasilkan Kartu QR.
+              </p>
+              <div className="flex flex-wrap gap-2 mt-3">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('pengaturan')}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Pengaturan Lembaga <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('santri')}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#047857] text-white text-xs font-semibold hover:bg-[#065F46]"
+                >
+                  Tambah Halaqah & Santri <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white border border-slate-200 rounded-2xl p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Santri Aktif</span>
+            <Users className="w-4 h-4 text-slate-400" />
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-bold text-slate-900">{activeSantri.length}</span>
+            <span className="text-xs text-slate-500">di {db.halaqah.length} halaqah</span>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Setoran Hari Ini</span>
+            <BookMarked className="w-4 h-4 text-[#047857]" />
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-bold text-slate-900">{uniqueSetorToday}</span>
+            <span className="text-xs text-slate-500">dari {activeSantri.length} santri</span>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Presensi Hari Ini</span>
+            <UserCheck className="w-4 h-4 text-[#047857]" />
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-bold text-slate-900">{hadirToday}</span>
+            <span className="text-xs text-slate-500">
+              hadir ({todayPresensi.length}/{activeSantri.length} terdata)
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Perlu Perhatian</h2>
+              <p className="text-xs text-slate-500">Tidak hadir ≥ 3 kali dalam 2 pekan terakhir</p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+            {perluPerhatian.length} Santri
+          </span>
+        </div>
+
+        {perluPerhatian.length === 0 ? (
+          <div className="p-6 text-center text-sm text-slate-500">
+            Belum ada santri yang tidak hadir ≥ 3 kali dalam 2 pekan terakhir.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {perluPerhatian.map(({ santri, totalAbsen, alfa, izin, sakit }) => {
+              const waText = encodeURIComponent(
+                `Assalamu'alaikum Bapak/Ibu ${santri.namaWali}, kami dari ${
+                  db.settings.institutionName || 'lembaga'
+                } ingin menanyakan kabar ananda ${santri.namaLengkap} karena dalam 2 pekan terakhir tercatat ${totalAbsen} kali tidak hadir.`
+              );
+              return (
+                <div
+                  key={santri.id}
+                  className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-sm text-slate-900">{santri.namaLengkap}</span>
+                      <span className="text-xs text-slate-500">
+                        · {halaqahMap[santri.halaqahId] || 'Belum Diatur'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 mt-1 text-xs">
+                      <span className="font-medium text-rose-700">{totalAbsen}x Tidak Hadir</span>
+                      {alfa > 0 && <span className="text-rose-600">· Alfa: {alfa}</span>}
+                      {sakit > 0 && <span className="text-sky-700">· Sakit: {sakit}</span>}
+                      {izin > 0 && <span className="text-amber-700">· Izin: {izin}</span>}
+                    </div>
+                  </div>
+                  {santri.waWali && (
+                    <a
+                      href={`https://wa.me/${formatWaNumber(santri.waWali)}?text=${waText}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-[#047857] border border-emerald-200 text-xs font-semibold"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      Hubungi Wali
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function UstazSantri({
+  db,
+  onSaveSantri,
+  onDeleteSantri,
+  onSaveHalaqah,
+  onDeleteHalaqah,
+  onOpenQrModal,
+  onOpenPortal,
+}) {
+  const [search, setSearch] = useState('');
+  const [filterHalaqah, setFilterHalaqah] = useState('ALL');
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [errors, setErrors] = useState({});
+
+  const [hlqModalOpen, setHlqModalOpen] = useState(false);
+  const [editingHlq, setEditingHlq] = useState(null);
+  const [hlqForm, setHlqForm] = useState({ name: '', level: '', schedule: '', ustaz: '' });
+  const [hlqError, setHlqError] = useState('');
+  const [deleteHlqTarget, setDeleteHlqTarget] = useState(null);
+
+  const emptyForm = {
+    namaLengkap: '',
+    panggilan: '',
+    halaqahId: db.halaqah[0]?.id || '',
+    tanggalLahir: '',
+    namaWali: '',
+    waWali: '',
+    catatanUmum: '',
+  };
+  const [form, setForm] = useState(emptyForm);
+
+  const halaqahMap = useMemo(() => {
+    const m = {};
+    db.halaqah.forEach((h) => {
+      m[h.id] = h.name;
+    });
+    return m;
+  }, [db.halaqah]);
+
+  const filtered = useMemo(() => {
+    return db.santri.filter((s) => {
+      const matchH =
+        filterHalaqah === 'ALL' ||
+        (filterHalaqah === 'UNASSIGNED' ? !s.halaqahId : s.halaqahId === filterHalaqah);
+      const q = search.trim().toLowerCase();
+      const matchQ =
+        !q ||
+        s.namaLengkap.toLowerCase().includes(q) ||
+        s.panggilan.toLowerCase().includes(q) ||
+        s.namaWali.toLowerCase().includes(q);
+      return matchH && matchQ;
+    });
+  }, [db.santri, filterHalaqah, search]);
+
+  const openAddHlq = () => {
+    setEditingHlq(null);
+    setHlqForm({ name: '', level: '', schedule: '', ustaz: db.settings.ustazName || '' });
+    setHlqError('');
+    setHlqModalOpen(true);
+  };
+
+  const openEditHlq = (h) => {
+    setEditingHlq(h);
+    setHlqForm({
+      id: h.id,
+      name: h.name,
+      level: h.level || '',
+      schedule: h.schedule || '',
+      ustaz: h.ustaz || '',
+    });
+    setHlqError('');
+    setHlqModalOpen(true);
+  };
+
+  const handleSaveHlq = (e) => {
+    e.preventDefault();
+    if (!hlqForm.name.trim()) {
+      setHlqError('Nama halaqah wajib diisi.');
+      return;
+    }
+    onSaveHalaqah(hlqForm);
+    setHlqModalOpen(false);
+  };
+
+  const openAdd = () => {
+    setEditing(null);
+    setForm({ ...emptyForm, halaqahId: db.halaqah[0]?.id || '' });
+    setErrors({});
+    setFormOpen(true);
+  };
+
+  const openEdit = (s) => {
+    setEditing(s);
+    setForm({
+      id: s.id,
+      namaLengkap: s.namaLengkap,
+      panggilan: s.panggilan,
+      halaqahId: s.halaqahId || '',
+      tanggalLahir: s.tanggalLahir || '',
+      namaWali: s.namaWali,
+      waWali: s.waWali,
+      catatanUmum: s.catatanUmum || '',
+    });
+    setErrors({});
+    setFormOpen(true);
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const errs = {};
+    if (!form.namaLengkap.trim()) errs.namaLengkap = 'Nama lengkap wajib diisi.';
+    if (!form.panggilan.trim()) errs.panggilan = 'Nama panggilan wajib diisi.';
+    if (!form.namaWali.trim()) errs.namaWali = 'Nama wali wajib diisi.';
+    if (!form.waWali.trim() || form.waWali.replace(/\D/g, '').length < 8) {
+      errs.waWali = 'Nomor WhatsApp wali tidak valid.';
+    }
+    if (Object.keys(errs).length > 0) {
+      setErrors(errs);
+      return;
+    }
+    onSaveSantri({ ...form, waWali: formatWaNumber(form.waWali) });
+    setFormOpen(false);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Santri & Halaqah</h1>
+          <p className="text-sm text-slate-500">Kelola halaqah, data santri, dan token QR unik 12 karakter.</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={openAddHlq}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-sm font-semibold"
+          >
+            <Plus className="w-4 h-4 text-[#047857]" />
+            Halaqah
+          </button>
+          <button
+            type="button"
+            onClick={openAdd}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold"
+          >
+            <Plus className="w-4 h-4" />
+            Tambah Santri
+          </button>
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
+        <h2 className="text-sm font-bold text-slate-900 mb-3">Daftar Halaqah ({db.halaqah.length})</h2>
+        {db.halaqah.length === 0 ? (
+          <p className="text-xs text-slate-500 py-3">
+            Belum ada halaqah. Klik <strong>+ Halaqah</strong> untuk membuat kelompok belajar.
+          </p>
+        ) : (
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {db.halaqah.map((h) => {
+              const count = db.santri.filter((s) => s.halaqahId === h.id).length;
+              return (
+                <div
+                  key={h.id}
+                  className="p-3.5 rounded-xl border border-slate-200 bg-[#FAFAFA] flex items-start justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-slate-900 truncate">{h.name}</p>
+                    <p className="text-xs text-slate-500 mt-0.5">{count} santri</p>
+                    {h.ustaz && <p className="text-[11px] text-slate-500 mt-1 truncate">{h.ustaz}</p>}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openEditHlq(h)}
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-white border border-transparent hover:border-slate-200"
+                      title="Edit halaqah"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteHlqTarget(h)}
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-white border border-transparent hover:border-slate-200"
+                      title="Hapus halaqah"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-col md:flex-row gap-3">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Cari nama santri, panggilan, atau nama wali..."
+            className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+          />
+        </div>
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0">
+          <button
+            type="button"
+            onClick={() => setFilterHalaqah('ALL')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border ${
+              filterHalaqah === 'ALL'
+                ? 'bg-[#047857] text-white border-[#047857]'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            Semua ({db.santri.length})
+          </button>
+          {db.halaqah.map((h) => (
+            <button
+              key={h.id}
+              type="button"
+              onClick={() => setFilterHalaqah(h.id)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border ${
+                filterHalaqah === h.id
+                  ? 'bg-[#047857] text-white border-[#047857]'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {h.name} ({db.santri.filter((s) => s.halaqahId === h.id).length})
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {filtered.length === 0 ? (
+        <EmptyState
+          icon={Users}
+          title={db.santri.length === 0 ? 'Belum ada santri terdaftar' : 'Tidak ada santri yang cocok'}
+          description={
+            db.santri.length === 0
+              ? 'Tambahkan santri untuk mendapatkan token QR unik dan mulai mencatat perkembangan.'
+              : 'Coba ubah kata kunci pencarian atau filter halaqah.'
+          }
+          action={
+            db.santri.length === 0 && (
+              <button
+                type="button"
+                onClick={openAdd}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-xs font-semibold"
+              >
+                <Plus className="w-4 h-4" />
+                Tambah Santri
+              </button>
+            )
+          }
+        />
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden divide-y divide-slate-100">
+          {filtered.map((s) => (
+            <div
+              key={s.id}
+              className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-sm text-slate-900">{s.namaLengkap}</span>
+                  <span className="text-xs text-slate-500">({s.panggilan})</span>
+                  <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-50 text-[#047857] border border-emerald-200">
+                    {halaqahMap[s.halaqahId] || 'Belum Diatur'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>Wali: {s.namaWali}</span>
+                  <span>·</span>
+                  <span>WA: +{s.waWali}</span>
+                  {s.tanggalLahir && (
+                    <>
+                      <span>·</span>
+                      <span>PIN: {getPinFromDob(s.tanggalLahir)}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpenQrModal(s)}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-medium text-[#047857] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  QR
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenPortal(s.qrToken)}
+                  className="p-2 rounded-lg text-slate-600 hover:bg-slate-100 border border-slate-200"
+                  title="Buka Portal Wali"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEdit(s)}
+                  className="p-2 rounded-lg text-slate-600 hover:bg-slate-100 border border-slate-200"
+                  title="Edit"
+                >
+                  <Edit2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(s)}
+                  className="p-2 rounded-lg text-rose-600 hover:bg-rose-50 border border-slate-200"
+                  title="Hapus"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {hlqModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-xl">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-bold text-slate-900">
+                {editingHlq ? 'Edit Halaqah' : 'Tambah Halaqah'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setHlqModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveHlq} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Halaqah *</label>
+                <input
+                  type="text"
+                  value={hlqForm.name}
+                  onChange={(e) => setHlqForm({ ...hlqForm, name: e.target.value })}
+                  placeholder="Contoh: Iqro 1-3 / Tahfidz Juz 30"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                />
+                {hlqError && <p className="text-xs text-rose-600 mt-1">{hlqError}</p>}
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Pengajar Pembimbing</label>
+                <input
+                  type="text"
+                  value={hlqForm.ustaz}
+                  onChange={(e) => setHlqForm({ ...hlqForm, ustaz: e.target.value })}
+                  placeholder="Nama ustaz / ustazah"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Jadwal</label>
+                <input
+                  type="text"
+                  value={hlqForm.schedule}
+                  onChange={(e) => setHlqForm({ ...hlqForm, schedule: e.target.value })}
+                  placeholder="Contoh: Senin - Jumat, 16.00 WIB"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setHlqModalOpen(false)}
+                  className="px-4 py-2.5 rounded-xl text-sm font-medium text-slate-700 border border-slate-200"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-[#047857] hover:bg-[#065F46]"
+                >
+                  Simpan
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {formOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[2px] p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 shadow-xl">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-bold text-slate-900">
+                {editing ? 'Edit Data Santri' : 'Tambah Santri Baru'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setFormOpen(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="grid sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Lengkap *</label>
+                  <input
+                    type="text"
+                    value={form.namaLengkap}
+                    onChange={(e) => setForm({ ...form, namaLengkap: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                  />
+                  {errors.namaLengkap && <p className="text-xs text-rose-600 mt-1">{errors.namaLengkap}</p>}
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Panggilan *</label>
+                  <input
+                    type="text"
+                    value={form.panggilan}
+                    onChange={(e) => setForm({ ...form, panggilan: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                  />
+                  {errors.panggilan && <p className="text-xs text-rose-600 mt-1">{errors.panggilan}</p>}
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Halaqah</label>
+                  <select
+                    value={form.halaqahId}
+                    onChange={(e) => setForm({ ...form, halaqahId: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:border-[#047857]"
+                  >
+                    <option value="">-- Pilih Halaqah --</option>
+                    {db.halaqah.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Tanggal Lahir (PIN DDMM)</label>
+                  <input
+                    type="date"
+                    value={form.tanggalLahir}
+                    onChange={(e) => setForm({ ...form, tanggalLahir: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Wali Santri *</label>
+                  <input
+                    type="text"
+                    value={form.namaWali}
+                    onChange={(e) => setForm({ ...form, namaWali: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                  />
+                  {errors.namaWali && <p className="text-xs text-rose-600 mt-1">{errors.namaWali}</p>}
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">No. WhatsApp Wali *</label>
+                  <input
+                    type="text"
+                    value={form.waWali}
+                    onChange={(e) => setForm({ ...form, waWali: e.target.value })}
+                    placeholder="08xxxxxxxxxx"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                  />
+                  {errors.waWali && <p className="text-xs text-rose-600 mt-1">{errors.waWali}</p>}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Catatan Umum</label>
+                <textarea
+                  rows={2}
+                  value={form.catatanUmum}
+                  onChange={(e) => setForm({ ...form, catatanUmum: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setFormOpen(false)}
+                  className="px-4 py-2.5 rounded-xl text-sm font-medium text-slate-700 border border-slate-200"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-[#047857] hover:bg-[#065F46]"
+                >
+                  Simpan
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Hapus Data Santri?"
+        description={`Hapus "${deleteTarget?.namaLengkap}" beserta riwayat presensi, setoran, dan akses QR-nya?`}
+        confirmLabel="Hapus"
+        danger
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          onDeleteSantri(deleteTarget.id);
+          setDeleteTarget(null);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteHlqTarget)}
+        title="Hapus Halaqah?"
+        description={`Hapus halaqah "${deleteHlqTarget?.name}"?`}
+        confirmLabel="Hapus"
+        danger
+        onCancel={() => setDeleteHlqTarget(null)}
+        onConfirm={() => {
+          onDeleteHalaqah(deleteHlqTarget.id);
+          setDeleteHlqTarget(null);
+        }}
+      />
+    </div>
+  );
+}
+
+function UstazPresensi({ db, onSetPresensi, onMarkAllHadir }) {
+  const [tanggal, setTanggal] = useState(toISODate(new Date()));
+  const [halaqahId, setHalaqahId] = useState(db.halaqah[0]?.id || '');
+
+  useEffect(() => {
+    if (!halaqahId && db.halaqah[0]?.id) {
+      setHalaqahId(db.halaqah[0].id);
+    }
+  }, [db.halaqah, halaqahId]);
+
+  const members = useMemo(
+    () => db.santri.filter((s) => s.aktif !== false && s.halaqahId === halaqahId),
+    [db.santri, halaqahId]
+  );
+
+  const statusMap = useMemo(() => {
+    const m = {};
+    db.presensi
+      .filter((p) => p.tanggal === tanggal)
+      .forEach((p) => {
+        m[p.santriId] = p.status;
+      });
+    return m;
+  }, [db.presensi, tanggal]);
+
+  const getBtnStyle = (st, active) => {
+    if (!active) {
+      return 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50';
+    }
+    if (st === 'Hadir') return 'bg-[#047857] text-white border-[#047857]';
+    if (st === 'Izin') return 'bg-amber-500 text-white border-amber-500';
+    if (st === 'Sakit') return 'bg-sky-600 text-white border-sky-600';
+    return 'bg-rose-600 text-white border-rose-600';
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Presensi 1-Klik</h1>
+          <p className="text-sm text-slate-500">Pilih tanggal dan halaqah, lalu ketuk status kehadiran.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => onMarkAllHadir({ tanggal, halaqahId })}
+          disabled={members.length === 0}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] disabled:opacity-50 text-white text-sm font-semibold"
+        >
+          <Check className="w-4 h-4" />
+          Tandai Semua Hadir
+        </button>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          {db.halaqah.length === 0 ? (
+            <span className="text-xs text-slate-500">Buat halaqah terlebih dahulu di menu Santri & Halaqah.</span>
+          ) : (
+            db.halaqah.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                onClick={() => setHalaqahId(h.id)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold border ${
+                  halaqahId === h.id
+                    ? 'bg-emerald-50 text-[#047857] border-emerald-300'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {h.name}
+              </button>
+            ))
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <Calendar className="w-4 h-4 text-slate-400" />
+          <input
+            type="date"
+            value={tanggal}
+            onChange={(e) => setTanggal(e.target.value)}
+            className="px-3 py-2 rounded-xl border border-slate-200 text-sm text-slate-800 focus:outline-none focus:border-[#047857]"
+          />
+        </div>
+      </div>
+
+      {members.length === 0 ? (
+        <EmptyState
+          icon={CheckSquare}
+          title="Belum ada santri di halaqah ini"
+          description="Pilih halaqah lain atau tambahkan santri ke halaqah ini."
+        />
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
+          {members.map((s) => {
+            const current = statusMap[s.id] || '';
+            return (
+              <div
+                key={s.id}
+                className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div>
+                  <span className="font-semibold text-sm text-slate-900">{s.namaLengkap}</span>
+                  <span className="text-xs text-slate-500 ml-2">({s.panggilan})</span>
+                </div>
+                <div className="grid grid-cols-4 sm:flex items-center gap-1.5">
+                  {STATUS_PRESENSI.map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() =>
+                        onSetPresensi({ tanggal, santriId: s.id, halaqahId, status: st })
+                      }
+                      className={`px-3 py-2 rounded-xl text-xs font-semibold border transition-colors ${getBtnStyle(
+                        st,
+                        current === st
+                      )}`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UstazSetoran({ db, onAddSetoran, onDeleteSetoran }) {
+  const [santriId, setSantriId] = useState(db.santri[0]?.id || '');
+  const [tanggal, setTanggal] = useState(toISODate(new Date()));
+  const [kategori, setKategori] = useState('Iqro');
+  const [capaian, setCapaian] = useState('');
+  const [kelancaran, setKelancaran] = useState('Lancar/Lanjut');
+  const [catatan, setCatatan] = useState('');
+  const [error, setError] = useState('');
+  const [filterSantri, setFilterSantri] = useState('ALL');
+
+  useEffect(() => {
+    if (!santriId && db.santri[0]?.id) {
+      setSantriId(db.santri[0].id);
+    }
+  }, [db.santri, santriId]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (!santriId) {
+      setError('Daftarkan dan pilih santri terlebih dahulu.');
+      return;
+    }
+    if (!capaian.trim()) {
+      setError('Detail capaian (Jilid/Surah & Halaman/Ayat) wajib diisi.');
+      return;
+    }
+    setError('');
+    onAddSetoran({
+      santriId,
+      tanggal,
+      kategori,
+      capaian: capaian.trim(),
+      kelancaran,
+      catatan: catatan.trim(),
+    });
+    setCapaian('');
+    setCatatan('');
+  };
+
+  const santriMap = useMemo(() => {
+    const m = {};
+    db.santri.forEach((s) => {
+      m[s.id] = s;
+    });
+    return m;
+  }, [db.santri]);
+
+  const visibleSetoran = useMemo(() => {
+    return db.setoran.filter((item) => filterSantri === 'ALL' || item.santriId === filterSantri);
+  }, [db.setoran, filterSantri]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-bold text-slate-900">Setoran & Catatan Personal</h1>
+        <p className="text-sm text-slate-500">Catat capaian Iqro, Al-Qur’an, hafalan/murajaah, atau adab/sikap santri.</p>
+      </div>
+
+      <form onSubmit={handleSubmit} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Santri</label>
+            <select
+              value={santriId}
+              onChange={(e) => setSantriId(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:border-[#047857]"
+            >
+              {db.santri.length === 0 && <option value="">Belum ada santri</option>}
+              {db.santri.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.namaLengkap} ({s.panggilan})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Tanggal</label>
+            <input
+              type="date"
+              value={tanggal}
+              onChange={(e) => setTanggal(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+            />
+          </div>
+        </div>
+
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Kategori</label>
+            <select
+              value={kategori}
+              onChange={(e) => setKategori(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:border-[#047857]"
+            >
+              {KATEGORI_SETORAN.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Status Kelancaran</label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {STATUS_KELANCARAN.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setKelancaran(st)}
+                  className={`py-2 px-2 rounded-xl text-xs font-semibold border transition-colors ${
+                    kelancaran === st
+                      ? 'bg-[#047857] text-white border-[#047857]'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            Capaian (Jilid/Surah & Halaman/Ayat) *
+          </label>
+          <input
+            type="text"
+            value={capaian}
+            onChange={(e) => setCapaian(e.target.value)}
+            placeholder="Contoh: Iqro 4 hal. 12 atau QS. An-Naba ayat 1-15"
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+          />
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Catatan Khusus Ustaz</label>
+          <textarea
+            rows={2}
+            value={catatan}
+            onChange={(e) => setCatatan(e.target.value)}
+            placeholder="Catatan makhraj, tajwid, murajaah di rumah, atau adab..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+          />
+        </div>
+
+        {error && <p className="text-xs text-rose-600 font-medium">{error}</p>}
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={db.santri.length === 0}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] disabled:opacity-50 text-white text-sm font-semibold"
+          >
+            <Plus className="w-4 h-4" />
+            Simpan Setoran
+          </button>
+        </div>
+      </form>
+
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-slate-900">Riwayat Setoran ({visibleSetoran.length})</h2>
+          <select
+            value={filterSantri}
+            onChange={(e) => setFilterSantri(e.target.value)}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
+          >
+            <option value="ALL">Semua Santri</option>
+            {db.santri.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.namaLengkap}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {visibleSetoran.length === 0 ? (
+          <EmptyState
+            icon={BookMarked}
+            title="Belum ada catatan setoran"
+            description="Setoran yang diinput akan muncul di sini dan pada linimasa wali santri."
+          />
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
+            {visibleSetoran.map((item) => {
+              const s = santriMap[item.santriId];
+              return (
+                <div key={item.id} className="p-4 sm:px-5 flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-sm text-slate-900">
+                        {s?.namaLengkap || 'Santri'}
+                      </span>
+                      <span className="text-xs px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-medium">
+                        {item.kategori}
+                      </span>
+                      <StatusBadge status={item.kelancaran} />
+                      <span className="text-xs text-slate-400">{formatTanggalID(item.tanggal, true)}</span>
+                    </div>
+                    <p className="text-sm text-slate-800 font-medium mt-1">{item.capaian}</p>
+                    {item.catatan && <p className="text-xs text-slate-500 mt-1">{item.catatan}</p>}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteSetoran(item.id)}
+                    className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                    title="Hapus setoran"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function UstazKegiatan({ db, onAddKegiatan, onDeleteKegiatan }) {
+  const [halaqahId, setHalaqahId] = useState(db.halaqah[0]?.id || '');
+  const [tanggal, setTanggal] = useState(toISODate(new Date()));
+  const [judul, setJudul] = useState('');
+  const [deskripsi, setDeskripsi] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!halaqahId && db.halaqah[0]?.id) {
+      setHalaqahId(db.halaqah[0].id);
+    }
+  }, [db.halaqah, halaqahId]);
+
+  const halaqahMap = useMemo(() => {
+    const m = {};
+    db.halaqah.forEach((h) => {
+      m[h.id] = h.name;
+    });
+    return m;
+  }, [db.halaqah]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (!judul.trim()) {
+      setError('Judul kegiatan wajib diisi.');
+      return;
+    }
+    setError('');
+    onAddKegiatan({
+      halaqahId,
+      tanggal,
+      judul: judul.trim(),
+      deskripsi: deskripsi.trim(),
+    });
+    setJudul('');
+    setDeskripsi('');
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-bold text-slate-900">Kegiatan Kelas</h1>
+        <p className="text-sm text-slate-500">
+          Publikasikan kegiatan bersama per halaqah agar tampil otomatis di linimasa seluruh santri terkait.
+        </p>
+      </div>
+
+      <form onSubmit={handleSubmit} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Halaqah Tujuan</label>
+            <select
+              value={halaqahId}
+              onChange={(e) => setHalaqahId(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:border-[#047857]"
+            >
+              <option value="">Semua Halaqah</option>
+              {db.halaqah.map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Tanggal</label>
+            <input
+              type="date"
+              value={tanggal}
+              onChange={(e) => setTanggal(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Judul Kegiatan / Pengumuman *</label>
+          <input
+            type="text"
+            value={judul}
+            onChange={(e) => setJudul(e.target.value)}
+            placeholder="Contoh: Praktik Wudu & Hafalan Doa Sebelum Makan"
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+          />
+          {error && <p className="text-xs text-rose-600 mt-1">{error}</p>}
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Deskripsi</label>
+          <textarea
+            rows={2}
+            value={deskripsi}
+            onChange={(e) => setDeskripsi(e.target.value)}
+            placeholder="Detail kegiatan atau informasi untuk wali santri..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+          />
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold"
+          >
+            <Megaphone className="w-4 h-4" />
+            Publikasikan Kegiatan
+          </button>
+        </div>
+      </form>
+
+      {db.kegiatan.length === 0 ? (
+        <EmptyState
+          icon={Megaphone}
+          title="Belum ada kegiatan kelas"
+          description="Catatan kegiatan halaqah akan tampil di sini dan di linimasa wali santri."
+        />
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
+          {db.kegiatan.map((k) => (
+            <div key={k.id} className="p-4 sm:px-5 flex items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-[#047857] border border-emerald-200">
+                    {k.halaqahId ? halaqahMap[k.halaqahId] || 'Halaqah' : 'Semua Halaqah'}
+                  </span>
+                  <span className="text-xs text-slate-400">{formatTanggalID(k.tanggal, true)}</span>
+                </div>
+                <h3 className="text-sm font-bold text-slate-900 mt-1">{k.judul}</h3>
+                {k.deskripsi && <p className="text-xs text-slate-600 mt-1">{k.deskripsi}</p>}
+              </div>
+              <button
+                type="button"
+                onClick={() => onDeleteKegiatan(k.id)}
+                className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SantriQrModal({ santri, db, onClose, onCopy, onResetToken, showToast }) {
+  const [confirmReset, setConfirmReset] = useState(false);
+  if (!santri) return null;
+
+  const halaqahName =
+    db.halaqah.find((h) => h.id === santri.halaqahId)?.name || 'Belum Diatur';
+  const portalUrl = getPortalUrl(santri.qrToken);
+
+  const waText = encodeURIComponent(
+    `Assalamu'alaikum Bapak/Ibu ${santri.namaWali}.\n\nBerikut tautan Buku Penghubung Digital ${
+      db.settings.institutionName || 'lembaga'
+    } untuk memantau perkembangan mengaji ananda *${santri.namaLengkap}*:\n${portalUrl}\n\n${
+      db.settings.requirePin && santri.tanggalLahir
+        ? `PIN (DDMM Tanggal Lahir): ${getPinFromDob(santri.tanggalLahir)}\n\n`
+        : ''
+    }Jazakumullahu khairan.`
+  );
+
+  const handleDownloadPng = () => {
+    const ok = downloadSantriCardPNG({
+      santri,
+      halaqahName,
+      institutionName: db.settings.institutionName,
+      portalUrl,
+    });
+    if (ok) {
+      showToast(`Kartu PNG ${santri.panggilan} berhasil diunduh.`);
+    } else {
+      showToast('Gagal mengunduh PNG kartu santri.', 'error');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[2px] p-4">
+      <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-xl">
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-base font-bold text-slate-900">Kartu Santri Digital</h3>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-600">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white text-center">
+          <div className="h-2 bg-[#047857]" />
+          <div className="p-5">
+            <p className="text-[11px] font-bold text-[#047857] uppercase tracking-wider">
+              {db.settings.institutionName || 'JEJAKSANTRI'}
+            </p>
+            <h4 className="text-lg font-bold text-slate-900 mt-1">{santri.namaLengkap}</h4>
+            <p className="text-xs text-slate-500 mt-0.5">Halaqah: {halaqahName}</p>
+            <div className="my-4 inline-flex p-2.5 border border-slate-200 rounded-xl bg-white">
+              <QrCodeSvg value={portalUrl} size={156} />
+            </div>
+            <p className="text-xs font-mono text-slate-700 bg-slate-50 py-1 px-2.5 rounded-lg border border-slate-200 inline-block">
+              {santri.qrToken}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 mt-4">
+          <button
+            type="button"
+            onClick={handleDownloadPng}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-xs font-semibold"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Unduh PNG
+          </button>
+          <button
+            type="button"
+            onClick={() => onCopy(portalUrl, 'Tautan portal wali santri disalin.')}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            Salin Link
+          </button>
+          {santri.waWali && (
+            <a
+              href={`https://wa.me/${formatWaNumber(santri.waWali)}?text=${waText}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[#047857] text-xs font-semibold"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              Kirim WA
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={() => setConfirmReset(true)}
+            className={`inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold ${
+              santri.waWali ? '' : 'col-span-1'
+            }`}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Reset QR
+          </button>
+        </div>
+
+        <ConfirmDialog
+          open={confirmReset}
+          title="Ganti / Reset QR Code?"
+          description={`Token QR lama (${santri.qrToken}) untuk ${santri.namaLengkap} akan langsung tidak berlaku setelah QR baru dibuat.`}
+          confirmLabel="Ya, Ganti QR"
+          danger
+          onCancel={() => setConfirmReset(false)}
+          onConfirm={() => {
+            onResetToken(santri.id);
+            setConfirmReset(false);
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function UstazQRCode({ db, onOpenQrModal, onCopy, onOpenPortal, showToast }) {
+  const [printMode, setPrintMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => db.santri.map((s) => s.id));
+
+  useEffect(() => {
+    const valid = new Set(db.santri.map((s) => s.id));
+    setSelectedIds((prev) => {
+      const kept = prev.filter((id) => valid.has(id));
+      return kept.length > 0 || db.santri.length === 0 ? kept : db.santri.map((s) => s.id);
+    });
+  }, [db.santri]);
+
+  const halaqahMap = useMemo(() => {
+    const m = {};
+    db.halaqah.forEach((h) => {
+      m[h.id] = h.name;
+    });
+    return m;
+  }, [db.halaqah]);
+
+  const toggleSelect = (id) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleAll = () => {
+    if (selectedIds.length === db.santri.length) setSelectedIds([]);
+    else setSelectedIds(db.santri.map((s) => s.id));
+  };
+
+  if (printMode) {
+    const chosen = db.santri.filter((s) => selectedIds.includes(s.id));
+    return (
+      <div className="space-y-4">
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 no-print">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setPrintMode(false)}
+              className="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Kembali
+            </button>
+            <span className="text-xs font-semibold text-slate-700">
+              Cetak Massal A4 ({chosen.length} kartu terpilih)
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleAll}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+            >
+              {selectedIds.length === db.santri.length ? 'Batalkan Semua' : 'Pilih Semua'}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              disabled={chosen.length === 0}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#047857] hover:bg-[#065F46] disabled:opacity-50 text-white text-xs font-semibold"
+            >
+              <Printer className="w-4 h-4" />
+              Cetak A4
+            </button>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-3 flex flex-wrap gap-2 no-print">
+          {db.santri.map((s) => {
+            const checked = selectedIds.includes(s.id);
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => toggleSelect(s.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
+                  checked
+                    ? 'bg-emerald-50 text-[#047857] border-emerald-300'
+                    : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
+                {checked ? '✓ ' : ''}
+                {s.namaLengkap}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="a4-print-sheet bg-white border border-slate-200 p-6 rounded-2xl">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+            {chosen.map((s) => (
+              <div
+                key={s.id}
+                className="a4-card border border-slate-300 rounded-xl p-3.5 text-center flex flex-col items-center justify-between bg-white"
+              >
+                <p className="text-[10px] font-bold text-[#047857] uppercase tracking-wider">
+                  {db.settings.institutionName || 'JEJAKSANTRI'}
+                </p>
+                <p className="text-sm font-bold text-slate-900 mt-1 line-clamp-1">{s.namaLengkap}</p>
+                <p className="text-[11px] text-slate-500 mb-2">
+                  {halaqahMap[s.halaqahId] || 'Belum Diatur'}
+                </p>
+                <QrCodeSvg value={getPortalUrl(s.qrToken)} size={112} />
+                <p className="text-[10px] font-mono text-slate-600 mt-2">{s.qrToken}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Kartu & QR Santri</h1>
+          <p className="text-sm text-slate-500">
+            Unduh kartu PNG, salin link, kirim WA, reset token QR, atau cetak massal A4.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setPrintMode(true)}
+          disabled={db.santri.length === 0}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] disabled:opacity-50 text-white text-sm font-semibold"
+        >
+          <Printer className="w-4 h-4" />
+          Cetak Massal A4
+        </button>
+      </div>
+
+      {db.santri.length === 0 ? (
+        <EmptyState
+          icon={QrCode}
+          title="Belum ada Kartu QR"
+          description="Daftarkan santri terlebih dahulu untuk menerbitkan Kartu QR."
+        />
+      ) : (
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {db.santri.map((s) => {
+            const url = getPortalUrl(s.qrToken);
+            const hlqName = halaqahMap[s.halaqahId] || 'Belum Diatur';
+            return (
+              <div
+                key={s.id}
+                className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col justify-between gap-4"
+              >
+                <div className="flex items-start gap-3.5">
+                  <div className="p-1.5 border border-slate-200 rounded-xl bg-white shrink-0">
+                    <QrCodeSvg value={url} size={68} />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-900 truncate">{s.namaLengkap}</h3>
+                    <p className="text-xs text-[#047857] font-medium mt-0.5">{hlqName}</p>
+                    <p className="text-[11px] font-mono text-slate-500 mt-1.5 bg-slate-50 px-2 py-0.5 rounded inline-block border border-slate-200">
+                      {s.qrToken}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => onOpenQrModal(s)}
+                    className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-xs font-semibold"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    Kartu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ok = downloadSantriCardPNG({
+                        santri: s,
+                        halaqahName: hlqName,
+                        institutionName: db.settings.institutionName,
+                        portalUrl: url,
+                      });
+                      if (ok && showToast) showToast(`PNG kartu ${s.panggilan} diunduh.`);
+                    }}
+                    className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    title="Unduh PNG"
+                  >
+                    <Download className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCopy(url, `Link portal ${s.panggilan} disalin.`)}
+                    className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    title="Salin Link"
+                  >
+                    <Copy className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPortal(s.qrToken)}
+                    className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    title="Buka Portal"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UstazSyahriah({ db, onToggleSyahriah }) {
+  const currentMonth = new Date().getMonth();
+  const currentYear = new Date().getFullYear();
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-bold text-slate-900">Syahriah Bulanan ({currentYear})</h1>
+        <p className="text-sm text-slate-500">Ketuk sel bulan untuk mengubah status Lunas / Belum Lunas.</p>
+      </div>
+
+      {db.santri.length === 0 ? (
+        <EmptyState
+          icon={Wallet}
+          title="Belum ada santri"
+          description="Tambahkan santri terlebih dahulu untuk mencatat syahriah 12 bulan."
+        />
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[780px]">
+            <thead>
+              <tr className="border-b border-slate-200 bg-[#FAFAFA] text-xs font-semibold text-slate-600">
+                <th className="py-3 px-4 sticky left-0 bg-[#FAFAFA] z-10 border-r border-slate-200">
+                  Santri
+                </th>
+                {BULAN_SHORT.map((b, idx) => (
+                  <th
+                    key={b}
+                    className={`py-3 px-2 text-center ${idx === currentMonth ? 'text-[#047857] font-bold' : ''}`}
+                  >
+                    {b}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {db.santri.map((s) => {
+                const row = Array.isArray(db.syahriah[s.id]) ? db.syahriah[s.id] : [];
+                return (
+                  <tr key={s.id} className="hover:bg-slate-50/60">
+                    <td className="py-3 px-4 font-semibold text-slate-900 sticky left-0 bg-white border-r border-slate-200 whitespace-nowrap">
+                      {s.namaLengkap}
+                    </td>
+                    {BULAN_SHORT.map((b, mIdx) => {
+                      const cell = row[mIdx] || { lunas: false, tanggalBayar: '' };
+                      return (
+                        <td key={b} className="py-2 px-1.5 text-center">
+                          <button
+                            type="button"
+                            onClick={() => onToggleSyahriah(s.id, mIdx)}
+                            title={
+                              cell.lunas
+                                ? `Lunas (${cell.tanggalBayar || '-'})`
+                                : 'Belum Lunas — klik untuk menandai Lunas'
+                            }
+                            className={`w-full py-2 px-1.5 rounded-lg font-semibold border transition-colors ${
+                              cell.lunas
+                                ? 'bg-emerald-50 text-[#047857] border-emerald-200 hover:bg-emerald-100'
+                                : 'bg-white text-slate-400 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            {cell.lunas ? 'Lunas' : 'Belum'}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UstazPengaturan({ db, onUpdateSettings, onClearAllData }) {
+  const [institutionName, setInstitutionName] = useState(db.settings.institutionName || '');
+  const [ustazName, setUstazName] = useState(db.settings.ustazName || '');
+  const [ustazWa, setUstazWa] = useState(db.settings.ustazWa || '');
+  const [requirePin, setRequirePin] = useState(Boolean(db.settings.requirePin));
+  const [showSyahriah, setShowSyahriah] = useState(db.settings.showSyahriah !== false);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+
+  useEffect(() => {
+    setInstitutionName(db.settings.institutionName || '');
+    setUstazName(db.settings.ustazName || '');
+    setUstazWa(db.settings.ustazWa || '');
+    setRequirePin(Boolean(db.settings.requirePin));
+    setShowSyahriah(db.settings.showSyahriah !== false);
+  }, [db.settings]);
+
+  const handleSave = (e) => {
+    e.preventDefault();
+    onUpdateSettings({
+      institutionName: institutionName.trim(),
+      ustazName: ustazName.trim(),
+      ustazWa: ustazWa.trim() ? formatWaNumber(ustazWa) : '',
+      requirePin,
+      showSyahriah,
+    });
+  };
+
+  const canReset = resetConfirmText.trim() === 'HAPUS SEMUA';
+
+  const handleReset = () => {
+    if (!canReset) return;
+    onClearAllData();
+    setResetConfirmText('');
+  };
+
+  return (
+    <div className="space-y-6 max-w-2xl">
+      <div>
+        <h1 className="text-xl font-bold text-slate-900">Pengaturan Lembaga</h1>
+        <p className="text-sm text-slate-500">
+          Identitas lembaga, keamanan PIN wali santri, visibilitas syahriah, dan reset data.
+        </p>
+      </div>
+
+      <form onSubmit={handleSave} className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Nama TPQ / Madrasah</label>
+          <input
+            type="text"
+            value={institutionName}
+            onChange={(e) => setInstitutionName(e.target.value)}
+            placeholder="Contoh: TPQ Ar-Rahman"
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+          />
+        </div>
+
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Nama Ustaz / Kepala TPQ</label>
+            <input
+              type="text"
+              value={ustazName}
+              onChange={(e) => setUstazName(e.target.value)}
+              placeholder="Nama pengajar"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Nomor WhatsApp Utama</label>
+            <input
+              type="text"
+              value={ustazWa}
+              onChange={(e) => setUstazWa(e.target.value)}
+              placeholder="628xxxxxxxxxx"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#047857]"
+            />
+          </div>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[#FAFAFA] border border-slate-200 flex items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              {requirePin ? (
+                <Lock className="w-4 h-4 text-[#047857]" />
+              ) : (
+                <Unlock className="w-4 h-4 text-slate-400" />
+              )}
+              <span className="text-sm font-semibold text-slate-900">
+                Kunci PIN 4-Digit (DDMM) Wali Santri
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Wali santri memasukkan 4 digit tanggal & bulan lahir santri (DDMM) saat membuka portal.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRequirePin(!requirePin)}
+            className={`w-12 h-7 rounded-full transition-colors p-1 shrink-0 ${
+              requirePin ? 'bg-[#047857]' : 'bg-slate-300'
+            }`}
+            aria-label="Toggle Kunci PIN"
+          >
+            <div
+              className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                requirePin ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[#FAFAFA] border border-slate-200 flex items-center justify-between gap-4">
+          <div>
+            <span className="text-sm font-semibold text-slate-900 block">
+              Tampilkan Status Syahriah di Portal Wali Santri
+            </span>
+            <p className="text-xs text-slate-500 mt-1">
+              Menampilkan ringkasan pembayaran bulanan santri di halaman pantau wali.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSyahriah(!showSyahriah)}
+            className={`w-12 h-7 rounded-full transition-colors p-1 shrink-0 ${
+              showSyahriah ? 'bg-[#047857]' : 'bg-slate-300'
+            }`}
+            aria-label="Toggle Syahriah"
+          >
+            <div
+              className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                showSyahriah ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold"
+          >
+            Simpan Pengaturan
+          </button>
+        </div>
+      </form>
+
+      <div className="bg-white border border-rose-200 rounded-2xl p-5 space-y-3">
+        <div>
+          <h3 className="text-sm font-bold text-rose-800">Reset Seluruh Data</h3>
+          <p className="text-xs text-slate-600 mt-0.5">
+            Menghapus seluruh halaqah, santri, presensi, setoran, kegiatan, syahriah, dan pengaturan secara permanen.
+          </p>
+        </div>
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1">
+            Ketik <span className="font-mono text-rose-700">HAPUS SEMUA</span> untuk mengaktifkan tombol reset:
+          </label>
+          <input
+            type="text"
+            value={resetConfirmText}
+            onChange={(e) => setResetConfirmText(e.target.value)}
+            placeholder="HAPUS SEMUA"
+            className="w-full px-3.5 py-2.5 rounded-xl border border-rose-200 text-sm font-mono focus:outline-none focus:border-rose-500"
+          />
+        </div>
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={!canReset}
+            onClick={handleReset}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-xs font-semibold"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Hapus Semua Data
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+   10. LAYOUT PANEL USTAZ (/ustaz) — SIDEBAR DESKTOP & BOTTOM BAR MOBILE
+   ============================================================================ */
+const USTAZ_NAV = [
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'santri', label: 'Santri & Halaqah', icon: Users },
+  { id: 'presensi', label: 'Presensi', icon: CheckSquare },
+  { id: 'setoran', label: 'Setoran', icon: BookMarked },
+  { id: 'kegiatan', label: 'Kegiatan Kelas', icon: Megaphone },
+  { id: 'qrcode', label: 'Kartu & QR', icon: QrCode },
+  { id: 'syahriah', label: 'Syahriah', icon: Wallet },
+  { id: 'pengaturan', label: 'Pengaturan', icon: Settings },
+];
+
+function UstazPanel({ db, activeTab, setActiveTab, navigate, actions, onCopy, showToast }) {
+  const [qrModalSantriId, setQrModalSantriId] = useState(null);
+  const qrModalSantri = useMemo(
+    () => db.santri.find((s) => s.id === qrModalSantriId) || null,
+    [db.santri, qrModalSantriId]
+  );
+
+  return (
+    <div className="min-h-screen bg-[#FAFAFA] text-slate-900 flex flex-col lg:flex-row">
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 no-print">
+        <div className="h-16 px-5 border-b border-slate-100 flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-[#047857] text-white flex items-center justify-center">
+            <BookOpen className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <span className="font-bold text-sm text-slate-900 block truncate">JejakSantri</span>
+            <span className="text-[11px] text-slate-500 block truncate">
+              {db.settings.institutionName || 'Panel Ustaz'}
+            </span>
+          </div>
+        </div>
+
+        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+          {USTAZ_NAV.map((item) => {
+            const IconComp = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  active
+                    ? 'bg-emerald-50 text-[#047857] font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <IconComp className={`w-4 h-4 ${active ? 'text-[#047857]' : 'text-slate-400'}`} />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-3 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100"
+          >
+            Halaman Depan
+          </button>
+        </div>
+      </aside>
+
+      <header className="lg:hidden sticky top-0 z-30 bg-white border-b border-slate-200 px-4 h-14 flex items-center justify-between no-print">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-[#047857] text-white flex items-center justify-center shrink-0">
+            <BookOpen className="w-4 h-4" />
+          </div>
+          <span className="font-bold text-sm text-slate-900 truncate">
+            {db.settings.institutionName || 'JejakSantri'}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="text-xs font-medium text-slate-600 px-2.5 py-1.5 rounded-lg border border-slate-200"
+        >
+          Beranda
+        </button>
+      </header>
+
+      <main className="flex-1 lg:pl-64 pb-24 lg:pb-10">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {activeTab === 'dashboard' && (
+            <UstazDashboard db={db} onNavigateTab={setActiveTab} />
+          )}
+          {activeTab === 'santri' && (
+            <UstazSantri
+              db={db}
+              onSaveSantri={actions.saveSantri}
+              onDeleteSantri={actions.deleteSantri}
+              onSaveHalaqah={actions.saveHalaqah}
+              onDeleteHalaqah={actions.deleteHalaqah}
+              onOpenQrModal={(s) => setQrModalSantriId(s.id)}
+              onOpenPortal={(token) => navigate(`/pantau/${token}`)}
+            />
+          )}
+          {activeTab === 'presensi' && (
+            <UstazPresensi
+              db={db}
+              onSetPresensi={actions.setPresensi}
+              onMarkAllHadir={actions.markAllHadir}
+            />
+          )}
+          {activeTab === 'setoran' && (
+            <UstazSetoran
+              db={db}
+              onAddSetoran={actions.addSetoran}
+              onDeleteSetoran={actions.deleteSetoran}
+            />
+          )}
+          {activeTab === 'kegiatan' && (
+            <UstazKegiatan
+              db={db}
+              onAddKegiatan={actions.addKegiatan}
+              onDeleteKegiatan={actions.deleteKegiatan}
+            />
+          )}
+          {activeTab === 'qrcode' && (
+            <UstazQRCode
+              db={db}
+              onOpenQrModal={(s) => setQrModalSantriId(s.id)}
+              onCopy={onCopy}
+              onOpenPortal={(token) => navigate(`/pantau/${token}`)}
+              showToast={showToast}
+            />
+          )}
+          {activeTab === 'syahriah' && (
+            <UstazSyahriah db={db} onToggleSyahriah={actions.toggleSyahriah} />
+          )}
+          {activeTab === 'pengaturan' && (
+            <UstazPengaturan
+              db={db}
+              onUpdateSettings={actions.updateSettings}
+              onClearAllData={actions.clearAllData}
+            />
+          )}
+        </div>
+      </main>
+
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 px-1 py-1 flex items-center justify-around no-print">
+        {USTAZ_NAV.map((item) => {
+          const IconComp = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`flex flex-col items-center justify-center py-1.5 px-1.5 rounded-lg min-w-0 ${
+                active ? 'text-[#047857] font-semibold' : 'text-slate-500'
+              }`}
+            >
+              <IconComp className="w-4 h-4 shrink-0" />
+              <span className="text-[10px] mt-0.5 truncate max-w-[54px]">{item.label.split(' ')[0]}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <SantriQrModal
+        santri={qrModalSantri}
+        db={db}
+        onClose={() => setQrModalSantriId(null)}
+        onCopy={onCopy}
+        onResetToken={actions.resetQrToken}
+        showToast={showToast}
+      />
+    </div>
+  );
+}
+
+/* ============================================================================
+   11. PORTAL WALI SANTRI (/pantau/:token)
+   ============================================================================ */
+function WaliPortal({ db, token, navigate, showToast }) {
+  const santri = useMemo(
+    () => db.santri.find((s) => s.qrToken === token) || null,
+    [db.santri, token]
+  );
+
+  const [pinVerified, setPinVerified] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [feedFilter, setFeedFilter] = useState('Semua');
+  const [reportMonth, setReportMonth] = useState(new Date().getMonth());
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [printFallbackOpen, setPrintFallbackOpen] = useState(false);
+
+  const currentYear = new Date().getFullYear();
+  const currentMonth = new Date().getMonth();
+
+  useEffect(() => {
+    setPinVerified(false);
+    setPinInput('');
+    setPinError('');
+  }, [token]);
+
+  if (!santri) {
+    const waAsk = encodeURIComponent(
+      `Assalamu'alaikum${
+        db.settings.ustazName ? ` ${db.settings.ustazName}` : ''
+      }, token atau tautan QR Code portal wali santri tidak valid atau sudah direset. Mohon kirimkan QR Code terbaru.`
+    );
+    return (
+      <div className="min-h-screen bg-[#FAFAFA] flex items-center justify-center p-4">
+        <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-7 text-center shadow-sm">
+          <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-3">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h1 className="text-lg font-bold text-slate-900">QR Code / Tautan Tidak Valid</h1>
+          <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+            Token akses tidak ditemukan atau telah diganti oleh ustaz. Silakan minta Kartu QR terbaru kepada pengajar.
+          </p>
+          <div className="mt-5 flex flex-col gap-2">
+            {db.settings.ustazWa && (
+              <a
+                href={`https://wa.me/${formatWaNumber(db.settings.ustazWa)}?text=${waAsk}`}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold"
+              >
+                <MessageCircle className="w-4 h-4" />
+                Hubungi Ustaz (WA)
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="w-full px-4 py-2.5 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100"
+            >
+              Kembali ke Halaman Depan
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const expectedPin = getPinFromDob(santri.tanggalLahir);
+  if (db.settings.requirePin && !pinVerified) {
+    const handlePinSubmit = (e) => {
+      e.preventDefault();
+      if (pinInput.trim() === expectedPin) {
+        setPinVerified(true);
+        setPinError('');
+      } else {
+        setPinError('PIN salah. Masukkan 4 digit DDMM tanggal lahir santri.');
+      }
+    };
+
+    return (
+      <div className="min-h-screen bg-[#FAFAFA] flex items-center justify-center p-4">
+        <div className="bg-white border border-slate-200 rounded-2xl max-w-sm w-full p-6 text-center shadow-sm">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-[#047857] flex items-center justify-center mx-auto mb-3">
+            <Lock className="w-6 h-6" />
+          </div>
+          <p className="text-xs font-semibold text-[#047857] uppercase tracking-wider">
+            {db.settings.institutionName || 'Buku Penghubung Santri'}
+          </p>
+          <h1 className="text-lg font-bold text-slate-900 mt-1">Verifikasi PIN Wali</h1>
+          <p className="text-xs text-slate-500 mt-1">
+            Masukkan 4 digit PIN (DDMM tanggal lahir <strong>{santri.panggilan}</strong>).
+          </p>
+          <form onSubmit={handlePinSubmit} className="mt-4 space-y-3">
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
+              placeholder="DDMM"
+              className="w-full text-center tracking-[0.4em] text-xl font-bold py-3 rounded-xl border border-slate-300 focus:outline-none focus:border-[#047857]"
+            />
+            {pinError && <p className="text-xs text-rose-600">{pinError}</p>}
+            <button
+              type="submit"
+              className="w-full py-3 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold"
+            >
+              Buka Portal Santri
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const halaqahObj = db.halaqah.find((h) => h.id === santri.halaqahId) || null;
+  const halaqahName = halaqahObj?.name || 'Belum Diatur';
+
+  const santriSetoran = useMemo(
+    () =>
+      db.setoran
+        .filter((st) => st.santriId === santri.id)
+        .sort((a, b) => String(b.tanggal).localeCompare(String(a.tanggal))),
+    [db.setoran, santri.id]
+  );
+
+  const santriKegiatan = useMemo(
+    () =>
+      db.kegiatan
+        .filter((k) => !k.halaqahId || k.halaqahId === santri.halaqahId)
+        .sort((a, b) => String(b.tanggal).localeCompare(String(a.tanggal))),
+    [db.kegiatan, santri.halaqahId]
+  );
+
+  const latestSetoran = santriSetoran[0] || null;
+
+  const monthPrefix = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`;
+  const monthPresensi = db.presensi.filter(
+    (p) => p.santriId === santri.id && String(p.tanggal).startsWith(monthPrefix)
+  );
+  const hadirCount = monthPresensi.filter((p) => p.status === 'Hadir').length;
+  const izinCount = monthPresensi.filter((p) => p.status === 'Izin').length;
+  const sakitCount = monthPresensi.filter((p) => p.status === 'Sakit').length;
+  const alfaCount = monthPresensi.filter((p) => p.status === 'Alfa').length;
+  const totalPertemuan = monthPresensi.length;
+  const hadirPercent = totalPertemuan > 0 ? Math.round((hadirCount / totalPertemuan) * 100) : 0;
+
+  const chartData = useMemo(() => {
+    const arr = [];
+    for (let offset = 5; offset >= 0; offset -= 1) {
+      const dt = new Date(currentYear, currentMonth - offset, 1);
+      const y = dt.getFullYear();
+      const m = dt.getMonth();
+      const prefix = `${y}-${String(m + 1).padStart(2, '0')}`;
+      const pMonth = db.presensi.filter(
+        (p) => p.santriId === santri.id && String(p.tanggal).startsWith(prefix)
+      );
+      const sMonth = santriSetoran.filter((s) => String(s.tanggal).startsWith(prefix));
+      arr.push({
+        bulan: BULAN_SHORT[m],
+        Hadir: pMonth.filter((p) => p.status === 'Hadir').length,
+        Setoran: sMonth.length,
+      });
+    }
+    return arr;
+  }, [db.presensi, santri.id, santriSetoran, currentYear, currentMonth]);
+
+  const timelineItems = useMemo(() => {
+    const list = [];
+
+    santriSetoran.forEach((st) => {
+      const isAdab = st.kategori === 'Adab/Sikap';
+      list.push({
+        id: `str_${st.id}`,
+        tanggal: st.tanggal,
+        group: isAdab ? 'Adab' : 'Bacaan/Hafalan',
+        badge: st.kategori,
+        title: st.capaian,
+        detail: st.catatan,
+        status: st.kelancaran,
+      });
+    });
+
+    santriKegiatan.forEach((k) => {
+      list.push({
+        id: `kgt_${k.id}`,
+        tanggal: k.tanggal,
+        group: 'Kegiatan',
+        badge: 'Kegiatan Kelas',
+        title: k.judul,
+        detail: k.deskripsi,
+        status: '',
+      });
+    });
+
+    list.sort((a, b) => String(b.tanggal).localeCompare(String(a.tanggal)));
+
+    if (feedFilter === 'Semua') return list;
+    return list.filter((item) => item.group === feedFilter);
+  }, [santriSetoran, santriKegiatan, feedFilter]);
+
+  const syahriahRow = Array.isArray(db.syahriah[santri.id]) ? db.syahriah[santri.id] : [];
+
+  const selectedPrefix = `${currentYear}-${String(reportMonth + 1).padStart(2, '0')}`;
+  const reportPresensi = db.presensi.filter(
+    (p) => p.santriId === santri.id && String(p.tanggal).startsWith(selectedPrefix)
+  );
+  const rHadir = reportPresensi.filter((p) => p.status === 'Hadir').length;
+  const rIzin = reportPresensi.filter((p) => p.status === 'Izin').length;
+  const rSakit = reportPresensi.filter((p) => p.status === 'Sakit').length;
+  const rAlfa = reportPresensi.filter((p) => p.status === 'Alfa').length;
+  const rTotal = reportPresensi.length;
+  const rPercent = rTotal > 0 ? Math.round((rHadir / rTotal) * 100) : 0;
+
+  const reportSetoran = santriSetoran.filter((s) => String(s.tanggal).startsWith(selectedPrefix));
+  const reportKegiatan = santriKegiatan.filter((k) => String(k.tanggal).startsWith(selectedPrefix));
+
+  const handleDownloadPdf = async () => {
+    setExportingPdf(true);
+    const ok = await exportMonthlyReportPdf({
+      santri,
+      halaqahName,
+      settings: db.settings,
+      monthIdx: reportMonth,
+      year: currentYear,
+      presensiSummary: {
+        percent: rPercent,
+        hadir: rHadir,
+        izin: rIzin,
+        sakit: rSakit,
+        alfa: rAlfa,
+        total: rTotal,
+      },
+      setoranList: reportSetoran,
+      kegiatanList: reportKegiatan,
+      onOpenPrintFallback: () => setPrintFallbackOpen(true),
+    });
+    setExportingPdf(false);
+    if (ok) {
+      showToast(`Rapor ${BULAN_ID[reportMonth]} ${currentYear} berhasil diunduh.`);
+    }
+  };
+
+  const waTargetNumber = formatWaNumber(db.settings.ustazWa || santri.waWali);
+  const waMsg = encodeURIComponent(
+    `Assalamu'alaikum${
+      db.settings.ustazName ? ` ${db.settings.ustazName}` : ''
+    }, saya wali santri dari *${santri.namaLengkap}* (${halaqahName}). Ingin menanyakan perkembangan mengaji ananda.`
+  );
+
+  return (
+    <div className="min-h-screen bg-[#FAFAFA] text-slate-900 pb-24">
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-20 no-print">
+        <div className="max-w-2xl mx-auto px-4 h-14 flex items-center justify-between">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-7 h-7 rounded-lg bg-[#047857] text-white flex items-center justify-center shrink-0">
+              <BookOpen className="w-4 h-4" />
+            </div>
+            <div className="leading-tight min-w-0">
+              <span className="text-sm font-bold text-slate-900 block truncate">
+                {db.settings.institutionName || 'JejakSantri'}
+              </span>
+              <span className="text-[10px] text-slate-500 block">Portal Wali Santri</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="text-xs font-medium text-slate-600 hover:text-slate-900 px-2.5 py-1.5 rounded-lg hover:bg-slate-100"
+          >
+            Beranda
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-2xl mx-auto px-4 py-5 space-y-5 no-print">
+        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+          <div className="h-1.5 bg-[#047857]" />
+          <div className="p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-[#047857] border border-emerald-200">
+                  Halaqah {halaqahName}
+                </span>
+                <h1 className="text-xl font-bold text-slate-900 mt-2">{santri.namaLengkap}</h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pembimbing: {halaqahObj?.ustaz || db.settings.ustazName || 'Pengajar Pembimbing'}
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <span className="text-2xl font-bold text-[#047857]">{hadirPercent}%</span>
+                <p className="text-[11px] text-slate-500">Hadir {BULAN_SHORT[currentMonth]}</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 mt-4 pt-4 border-t border-slate-100">
+              <div className="p-3 rounded-xl bg-[#FAFAFA] border border-slate-200/80">
+                <span className="text-[11px] font-semibold text-slate-500 block">Capaian Terakhir</span>
+                <p className="text-xs sm:text-sm font-bold text-slate-900 mt-0.5 line-clamp-1">
+                  {latestSetoran ? latestSetoran.capaian : 'Belum ada setoran'}
+                </p>
+                {latestSetoran && (
+                  <span className="text-[11px] text-slate-500">
+                    {formatTanggalID(latestSetoran.tanggal, true)}
+                  </span>
+                )}
+              </div>
+              <div className="p-3 rounded-xl bg-[#FAFAFA] border border-slate-200/80">
+                <span className="text-[11px] font-semibold text-slate-500 block">Rekap Bulan Ini</span>
+                <p className="text-xs sm:text-sm font-bold text-slate-900 mt-0.5">
+                  {hadirCount} Hadir · {izinCount + sakitCount} Izin/Sakit · {alfaCount} Alfa
+                </p>
+                <span className="text-[11px] text-slate-500">
+                  {totalPertemuan} pertemuan tercatat
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="bg-white border border-slate-200 rounded-2xl p-5">
+          <h2 className="text-sm font-bold text-slate-900 mb-3">Grafik Kehadiran & Setoran (6 Bulan)</h2>
+          <div className="h-52 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E5E7EB" vertical={false} />
+                <XAxis
+                  dataKey="bulan"
+                  tick={{ fontSize: 11, fill: '#64748B' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  allowDecimals={false}
+                  tick={{ fontSize: 11, fill: '#64748B' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  contentStyle={{
+                    borderRadius: '12px',
+                    borderColor: '#E5E7EB',
+                    fontSize: '12px',
+                  }}
+                />
+                <Bar dataKey="Hadir" fill="#047857" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="Setoran" fill="#64748B" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-900">Linimasa Perkembangan</h2>
+            <div className="flex items-center gap-1 overflow-x-auto pb-1 sm:pb-0">
+              {['Semua', 'Bacaan/Hafalan', 'Kegiatan', 'Adab'].map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setFeedFilter(tab)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap border ${
+                    feedFilter === tab
+                      ? 'bg-[#047857] text-white border-[#047857]'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {timelineItems.length === 0 ? (
+            <p className="text-xs text-slate-500 py-6 text-center">
+              Belum ada catatan pada kategori ini.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {timelineItems.map((item) => (
+                <div key={item.id} className="py-3.5 first:pt-0 last:pb-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                        {item.badge}
+                      </span>
+                      <span className="text-xs text-slate-400">{formatTanggalID(item.tanggal, true)}</span>
+                    </div>
+                    {item.status && <StatusBadge status={item.status} />}
+                  </div>
+                  <p className="text-sm font-semibold text-slate-900 mt-1">{item.title}</p>
+                  {item.detail && (
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">{item.detail}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {db.settings.showSyahriah !== false && (
+          <section className="bg-white border border-slate-200 rounded-2xl p-5">
+            <h2 className="text-sm font-bold text-slate-900 mb-3">Status Syahriah ({currentYear})</h2>
+            <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+              {BULAN_SHORT.map((b, idx) => {
+                const isLunas = Boolean(syahriahRow[idx]?.lunas);
+                return (
+                  <div
+                    key={b}
+                    className={`p-2 rounded-xl border text-center ${
+                      isLunas
+                        ? 'bg-emerald-50/70 border-emerald-200 text-[#047857]'
+                        : 'bg-[#FAFAFA] border-slate-200 text-slate-400'
+                    }`}
+                  >
+                    <span className="text-[11px] font-semibold block">{b}</span>
+                    <span className="text-[11px] font-bold mt-0.5 block">
+                      {isLunas ? 'Lunas' : 'Belum'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        <section className="bg-white border border-slate-200 rounded-2xl p-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Rapor Bulanan (PDF Hitam-Putih)</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Format tabel hitam-putih polos tanpa blok warna latar untuk cetak hemat tinta.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={reportMonth}
+                onChange={(e) => setReportMonth(Number(e.target.value))}
+                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white"
+              >
+                {BULAN_ID.map((mName, idx) => (
+                  <option key={mName} value={idx}>
+                    {mName} {currentYear}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                disabled={exportingPdf}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shrink-0"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                {exportingPdf ? 'Menyiapkan...' : 'Unduh PDF'}
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      {waTargetNumber && (
+        <div className="fixed bottom-4 inset-x-0 px-4 z-30 pointer-events-none no-print">
+          <div className="max-w-2xl mx-auto flex justify-end">
+            <a
+              href={`https://wa.me/${waTargetNumber}?text=${waMsg}`}
+              target="_blank"
+              rel="noreferrer"
+              className="pointer-events-auto inline-flex items-center gap-2 px-5 py-3.5 rounded-full bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold shadow-lg"
+            >
+              <MessageCircle className="w-4 h-4" />
+              Tanya Ustaz via WhatsApp
+            </a>
+          </div>
+        </div>
+      )}
+
+      {printFallbackOpen && (
+        <div className="fixed inset-0 z-50 bg-white overflow-y-auto p-6">
+          <div className="max-w-3xl mx-auto">
+            <div className="flex items-center justify-between mb-6 no-print">
+              <button
+                type="button"
+                onClick={() => setPrintFallbackOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-300 text-sm font-medium"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-black text-white text-sm font-semibold"
+              >
+                <Printer className="w-4 h-4" />
+                Cetak Hitam-Putih
+              </button>
+            </div>
+
+            <div className="text-black bg-white">
+              <div className="text-center border-b-2 border-black pb-3 mb-4">
+                <h1 className="text-lg font-bold uppercase">
+                  {String(db.settings.institutionName || 'TPQ / MADRASAH').toUpperCase()}
+                </h1>
+                <p className="text-xs mt-1">
+                  LAPORAN BULANAN SANTRI — {BULAN_ID[reportMonth].toUpperCase()} {currentYear}
+                </p>
+              </div>
+              <p className="text-xs mb-3">
+                <strong>Nama:</strong> {santri.namaLengkap} · <strong>Halaqah:</strong> {halaqahName} ·{' '}
+                <strong>Kehadiran:</strong> {rPercent}% ({rHadir}/{rTotal})
+              </p>
+              <table className="w-full border-collapse border border-black text-xs mb-6">
+                <thead>
+                  <tr>
+                    <th className="border border-black p-2 text-left">Tanggal</th>
+                    <th className="border border-black p-2 text-left">Kategori</th>
+                    <th className="border border-black p-2 text-left">Capaian</th>
+                    <th className="border border-black p-2 text-left">Status</th>
+                    <th className="border border-black p-2 text-left">Catatan</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {reportSetoran.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="border border-black p-2 text-center">
+                        Tidak ada catatan setoran pada bulan ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    reportSetoran.map((item) => (
+                      <tr key={item.id}>
+                        <td className="border border-black p-2">{formatTanggalID(item.tanggal, true)}</td>
+                        <td className="border border-black p-2">{item.kategori}</td>
+                        <td className="border border-black p-2">{item.capaian}</td>
+                        <td className="border border-black p-2">{item.kelancaran}</td>
+                        <td className="border border-black p-2">{item.catatan || '-'}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+   12. APP UTAMA & ROUTING AMAN
+   ============================================================================ */
+function parseRoute() {
+  try {
+    if (typeof window !== 'undefined') {
+      const searchParams = new URLSearchParams(window.location.search || '');
+      const queryToken = searchParams.get('pantau');
+      if (queryToken && queryToken.trim()) {
+        return { view: 'wali', token: queryToken.trim() };
+      }
+
+      const hashRaw = (window.location.hash || '').replace(/^#/, '');
+      const pathRaw = hashRaw || window.location.pathname || '/';
+      if (pathRaw.startsWith('/pantau/')) {
+        const tok = pathRaw.replace('/pantau/', '').split(/[/?#]/)[0];
+        if (tok) return { view: 'wali', token: decodeURIComponent(tok) };
+      }
+      if (pathRaw.startsWith('/ustaz')) {
+        const sub = pathRaw.replace(/^\/ustaz\/?/, '').split(/[/?#]/)[0] || 'dashboard';
+        return { view: 'ustaz', tab: sub };
+      }
+    }
+  } catch {
+    // Aman jika akses properti window dibatasi
+  }
+  return { view: 'landing', tab: 'dashboard', token: '' };
+}
+
+function safeSyncUrl(targetPath) {
+  try {
+    if (typeof window === 'undefined') return;
+    if (targetPath.startsWith('/pantau/')) {
+      const tok = targetPath.replace('/pantau/', '').split(/[/?#]/)[0];
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set('pantau', tok);
+        window.history.replaceState({}, '', u.toString());
+        return;
+      } catch {
+        // Fallback ke hash
+      }
+      window.location.hash = targetPath;
+      return;
+    }
+
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.delete('pantau');
+      window.history.replaceState({}, '', u.toString());
+    } catch {
+      // Fallback ke hash
+    }
+    window.location.hash = targetPath;
+  } catch {
+    // Abaikan jika sandbox memblokir manipulasi URL
+  }
+}
+
+export function App() {
+  const [db, setDb] = useState(() => dataService.getDB());
+  const [route, setRoute] = useState(() => parseRoute());
+  const [toasts, setToasts] = useState([]);
+
+  const showToast = useCallback((message, type = 'success') => {
+    const id = generateId('toast');
+    setToasts((prev) => [...prev, { id, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3200);
+  }, []);
+
+  const dismissToast = useCallback((id) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const navigate = useCallback((targetPath) => {
+    safeSyncUrl(targetPath);
+    if (targetPath.startsWith('/pantau/')) {
+      const tok = targetPath.replace('/pantau/', '').split(/[/?#]/)[0];
+      setRoute({ view: 'wali', token: decodeURIComponent(tok || ''), tab: 'dashboard' });
+    } else if (targetPath.startsWith('/ustaz')) {
+      const sub = targetPath.replace(/^\/ustaz\/?/, '').split(/[/?#]/)[0] || 'dashboard';
+      setRoute({ view: 'ustaz', tab: sub, token: '' });
+    } else {
+      setRoute({ view: 'landing', tab: 'dashboard', token: '' });
+    }
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      // Abaikan
+    }
+  }, []);
+
+  const setUstazTab = useCallback((tabId) => {
+    safeSyncUrl(`/ustaz/${tabId}`);
+    setRoute((prev) => ({ ...prev, view: 'ustaz', tab: tabId }));
+  }, []);
+
+  useEffect(() => {
+    const handleHashChange = () => setRoute(parseRoute());
+    try {
+      window.addEventListener('hashchange', handleHashChange);
+      window.addEventListener('popstate', handleHashChange);
+    } catch {
+      // Abaikan
+    }
+    return () => {
+      try {
+        window.removeEventListener('hashchange', handleHashChange);
+        window.removeEventListener('popstate', handleHashChange);
+      } catch {
+        // Abaikan
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(
+    async (text, successMsg = 'Tautan berhasil disalin.') => {
+      try {
+        if (navigator?.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast(successMsg);
+          return;
+        }
+      } catch {
+        // Lanjut ke fallback textarea
+      }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(successMsg);
+      } catch {
+        showToast('Gagal menyalin tautan.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const actions = useMemo(
+    () => ({
+      saveHalaqah: (payload) => {
+        setDb((prev) => dataService.saveHalaqah(prev, payload));
+        showToast(payload.id ? 'Halaqah diperbarui.' : 'Halaqah ditambahkan.');
+      },
+      deleteHalaqah: (id) => {
+        setDb((prev) => dataService.deleteHalaqah(prev, id));
+        showToast('Halaqah dihapus.', 'info');
+      },
+      saveSantri: (payload) => {
+        setDb((prev) => dataService.saveSantri(prev, payload));
+        showToast(payload.id ? 'Data santri diperbarui.' : 'Santri baru ditambahkan.');
+      },
+      deleteSantri: (id) => {
+        setDb((prev) => dataService.deleteSantri(prev, id));
+        showToast('Data santri dihapus.', 'info');
+      },
+      resetQrToken: (santriId) => {
+        setDb((prev) => dataService.resetQrToken(prev, santriId));
+        showToast('QR Code baru diterbitkan. QR lama tidak aktif.');
+      },
+      setPresensi: (payload) => {
+        setDb((prev) => dataService.setPresensi(prev, payload));
+        showToast(`Presensi: ${payload.status}`);
+      },
+      markAllHadir: (payload) => {
+        setDb((prev) => dataService.markAllHadir(prev, payload));
+        showToast('Semua santri ditandai Hadir.');
+      },
+      addSetoran: (payload) => {
+        setDb((prev) => dataService.addSetoran(prev, payload));
+        showToast('Catatan setoran disimpan.');
+      },
+      deleteSetoran: (id) => {
+        setDb((prev) => dataService.deleteSetoran(prev, id));
+        showToast('Catatan setoran dihapus.', 'info');
+      },
+      addKegiatan: (payload) => {
+        setDb((prev) => dataService.addKegiatan(prev, payload));
+        showToast('Kegiatan kelas dipublikasikan.');
+      },
+      deleteKegiatan: (id) => {
+        setDb((prev) => dataService.deleteKegiatan(prev, id));
+        showToast('Kegiatan kelas dihapus.', 'info');
+      },
+      toggleSyahriah: (santriId, monthIdx) => {
+        setDb((prev) => dataService.toggleSyahriah(prev, santriId, monthIdx));
+        showToast(`Syahriah ${BULAN_ID[monthIdx]} diperbarui.`);
+      },
+      updateSettings: (patch) => {
+        setDb((prev) => dataService.updateSettings(prev, patch));
+        showToast('Pengaturan disimpan.');
+      },
+      clearAllData: () => {
+        setDb(dataService.clearAllData());
+        showToast('Seluruh data telah dihapus.', 'info');
+      },
+    }),
+    [showToast]
+  );
+
+  return (
+    <ErrorBoundary>
+      <style>{`
+        body {
+          background-color: #FAFAFA;
+          color: #0F172A;
+          font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+        }
+        @media print {
+          .no-print {
+            display: none !important;
+          }
+          body {
+            background: #FFFFFF !important;
+          }
+          .a4-print-sheet {
+            border: none !important;
+            padding: 0 !important;
+          }
+          .a4-card {
+            break-inside: avoid;
+            page-break-inside: avoid;
+          }
+        }
+      `}</style>
+
+      {route.view === 'ustaz' ? (
+        <UstazPanel
+          db={db}
+          activeTab={route.tab || 'dashboard'}
+          setActiveTab={setUstazTab}
+          navigate={navigate}
+          actions={actions}
+          onCopy={handleCopy}
+          showToast={showToast}
+        />
+      ) : route.view === 'wali' ? (
+        <WaliPortal
+          db={db}
+          token={route.token || ''}
+          navigate={navigate}
+          showToast={showToast}
+        />
+      ) : (
+        <LandingPage
+          db={db}
+          navigate={navigate}
+          onCopy={handleCopy}
+          showToast={showToast}
+        />
+      )}
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </ErrorBoundary>
+  );
+}
+
+export default App;
